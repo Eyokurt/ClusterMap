@@ -26,6 +26,7 @@ from clustermap.models import (
     ProblematicFile,
     VolumeInfo,
     extract_vcn_slice_lcns,
+    get_allocated_vcn_spans,
     get_overlapping_vcn_slices,
     is_recycle_bin_path,
 )
@@ -41,6 +42,69 @@ def _unpack_bitmap_array(bitmap_bytes: bytes, total_clusters: int) -> np.ndarray
         out[: len(bits)] = bits
         return out
     return bits.copy()
+
+
+def _subtract_intervals(
+    base: list[tuple[int, int]], sub: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Return sorted intervals in `base` not covered by `sub` in O(B + S) time."""
+    if not base:
+        return []
+    if not sub:
+        return list(base)
+    out: list[tuple[int, int]] = []
+    j = 0
+    n_sub = len(sub)
+    for bs, be in base:
+        if be <= bs:
+            continue
+        cur = bs
+        while j < n_sub and sub[j][1] <= cur:
+            j += 1
+        k = j
+        while k < n_sub and sub[k][0] < be:
+            ss, se = sub[k]
+            if ss > cur:
+                out.append((cur, min(be, ss)))
+            cur = max(cur, se)
+            if cur >= be:
+                break
+            k += 1
+        if cur < be:
+            out.append((cur, be))
+    return out
+
+
+def _is_target_collision_error(err: int) -> bool:
+    """Return True if Win32 error indicates target LCN collision/reservation rather than file lock."""
+    return err in (87, 112, 183)
+
+
+def _find_next_obstacle_free_span(
+    obstacles: list[tuple[int, int]],
+    cursor: int,
+    min_len: int,
+    max_len: int,
+    total_clusters: int,
+) -> tuple[int, int]:
+    """Find earliest gap [s, e) >= cursor free of `obstacles` with length >= min_len."""
+    if min_len <= 0 or max_len < min_len or cursor >= total_clusters:
+        return (-1, 0)
+    pos = max(0, cursor)
+    for os_s, os_e in obstacles:
+        if os_e <= pos:
+            continue
+        if os_s > pos:
+            avail = min(total_clusters, os_s) - pos
+            if avail >= min_len:
+                return (pos, min(max_len, avail))
+        pos = max(pos, os_e)
+        if pos >= total_clusters:
+            return (-1, 0)
+    avail = total_clusters - pos
+    if avail >= min_len:
+        return (pos, min(max_len, avail))
+    return (-1, 0)
 
 
 def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -198,6 +262,82 @@ class FreeSpaceIndex:
             self.intervals.pop(idx + 1)
             self._starts.pop(idx + 1)
 
+    def is_range_free(self, start: int, end: int) -> bool:
+        """Return True iff [start, end) is completely contained in a single free interval."""
+        if end <= start:
+            return True
+        if not self.intervals:
+            return False
+        idx = bisect_left(self._starts, start)
+        if idx > 0 and self.intervals[idx - 1][1] >= end:
+            return True
+        if idx < len(self.intervals) and self.intervals[idx][0] <= start and self.intervals[idx][1] >= end:
+            return True
+        return False
+
+    def first_occupied_in(self, start: int, end: int) -> tuple[int, int] | None:
+        """Return the first occupied [occ_s, occ_e) sub-range inside [start, end), or None."""
+        if end <= start:
+            return None
+        if not self.intervals:
+            return (start, end)
+        idx = max(0, bisect_left(self._starts, start) - 1)
+        pos = start
+        while idx < len(self.intervals):
+            iv_s, iv_e = self.intervals[idx]
+            if iv_e <= pos:
+                idx += 1
+                continue
+            if iv_s > pos:
+                return (pos, min(end, iv_s))
+            if iv_e >= end:
+                return None
+            pos = iv_e
+            idx += 1
+        return (pos, end) if pos < end else None
+
+    def occupied_intervals(self) -> list[tuple[int, int]]:
+        """Return complement of free intervals in [0, total_clusters)."""
+        if self.total_clusters <= 0:
+            return []
+        out: list[tuple[int, int]] = []
+        cursor = 0
+        for s, e in self.intervals:
+            if s > cursor:
+                out.append((cursor, min(self.total_clusters, s)))
+            cursor = max(cursor, e)
+            if cursor >= self.total_clusters:
+                break
+        if cursor < self.total_clusters:
+            out.append((cursor, self.total_clusters))
+        return out
+
+    def find_largest_gap(
+        self,
+        min_len: int = 1,
+        forbidden_range: tuple[int, int] | None = None,
+    ) -> tuple[int, int]:
+        """Return (start, length) of largest contiguous free gap >= min_len outside forbidden_range."""
+        best_s = -1
+        best_len = 0
+        for s, e in self.intervals:
+            if (e - s) < min_len:
+                continue
+            if forbidden_range is not None:
+                f_start, f_end = forbidden_range
+                left_end = min(e, f_start)
+                if left_end - s >= min_len and (left_end - s) > best_len:
+                    best_len = left_end - s
+                    best_s = s
+                right_start = max(s, f_end)
+                if e - right_start >= min_len and (e - right_start) > best_len:
+                    best_len = e - right_start
+                    best_s = right_start
+            elif (e - s) > best_len:
+                best_len = e - s
+                best_s = s
+        return (best_s, best_len)
+
 
 def diff_bitmap_bytes(
     prev_bytes: bytes,
@@ -259,6 +399,99 @@ def _build_locked_intervals(files: list[FileEntry]) -> list[tuple[int, int]]:
                 if ext.lcn >= 0 and ext.length > 0:
                     raw.append((ext.lcn, ext.lcn + ext.length))
     return _merge_intervals(raw)
+
+
+def _reserve_mft_zone(free_idx: FreeSpaceIndex, vinfo: VolumeInfo) -> None:
+    """Mark NTFS $MFT reserved zone as unavailable for normal file placement."""
+    mz_s = vinfo.mft_zone_start
+    mz_e = vinfo.mft_zone_end
+    if 0 <= mz_s < mz_e <= vinfo.total_clusters and (mz_e - mz_s) < (vinfo.total_clusters // 2):
+        free_idx.mark_allocated(mz_s, mz_e - mz_s)
+
+
+def _build_immovable_intervals(
+    free_idx: FreeSpaceIndex,
+    files: list[FileEntry],
+    vinfo: VolumeInfo,
+) -> list[tuple[int, int]]:
+    """Include locked/system files, unmapped occupied NTFS clusters, and $MFT zone."""
+    occupied = free_idx.occupied_intervals()
+    movable_raw = [
+        (ext.lcn, ext.lcn + ext.length)
+        for f in files
+        if not f.is_locked and not f.is_system
+        for ext in f.extents
+        if ext.lcn >= 0 and ext.length > 0
+    ]
+    unmapped = _subtract_intervals(occupied, _merge_intervals(movable_raw))
+    raw = _build_locked_intervals(files) + unmapped
+    mz_s = vinfo.mft_zone_start
+    mz_e = vinfo.mft_zone_end
+    if 0 <= mz_s < mz_e <= vinfo.total_clusters and (mz_e - mz_s) < (vinfo.total_clusters // 2):
+        raw.append((mz_s, mz_e))
+    return _merge_intervals(raw)
+
+
+def _evacuate_vcn_range_chunked(
+    backend: DiskBackend,
+    file_entry: FileEntry,
+    start_vcn: int,
+    length: int,
+    free_idx: FreeSpaceIndex,
+    extent_idx: "ExtentIndex",
+    total_clusters: int,
+    forbidden_range: tuple[int, int],
+    prefer_lcn: int,
+) -> tuple[bool, list[ProblematicFile], bool]:
+    """Evacuate [start_vcn, start_vcn + length) of file_entry outside forbidden_range.
+
+    Splits into largest available gaps when no single contiguous gap fits `length`.
+    Returns (all_ok, errors, disconnected).
+    """
+    errs: list[ProblematicFile] = []
+    cur_vcn = start_vcn
+    remaining = length
+    while remaining > 0:
+        gap = free_idx.find_nearest_gap(remaining, prefer_lcn, forbidden_range=forbidden_range)
+        move_len = remaining
+        if gap < 0:
+            gap, gap_len = free_idx.find_largest_gap(min_len=1, forbidden_range=forbidden_range)
+            if gap < 0 or gap_len <= 0:
+                errs.append(
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=112,
+                        reason_code="TAHLIYE_ALAN_YOK",
+                        reason_detail="Dilim tahliyesi için hedef dışında yeterli boşluk kalmadı.",
+                        lcn_start=file_entry.start_lcn,
+                    )
+                )
+                return (False, errs, False)
+            move_len = min(remaining, gap_len)
+
+        old_exts_snap = [Extent(e.vcn, e.lcn, e.length) for e in file_entry.extents]
+        old_segs = extract_vcn_slice_lcns(file_entry.extents, cur_vcn, move_len)
+        ok, prob = backend.move_file_vcn_slice(file_entry, cur_vcn, move_len, gap)
+        if ok:
+            for olcn, olen in old_segs:
+                free_idx.mark_free(olcn, olen)
+            free_idx.mark_allocated(gap, move_len)
+            extent_idx.remove_file(file_entry, old_exts_snap)
+            extent_idx.add_file(file_entry)
+            cur_vcn += move_len
+            remaining -= move_len
+        else:
+            if prob is not None:
+                errs.append(prob)
+                if win32_api.is_drive_disconnect_error(prob.win32_error):
+                    return (False, errs, True)
+                if _is_target_collision_error(prob.win32_error):
+                    free_idx.mark_allocated(gap, move_len)
+                    continue
+            return (False, errs, False)
+    return (True, errs, False)
 
 
 def _find_unblocked_window(
@@ -579,10 +812,12 @@ class DefragExecutor:
         errors: list[ProblematicFile] = []
 
         free_idx = FreeSpaceIndex.from_bitmap_bytes(self.backend.get_bitmap_bytes(), vinfo.total_clusters)
+        _reserve_mft_zone(free_idx, vinfo)
         t_start = time.perf_counter()
+        disconnected = False
 
         for idx, f in enumerate(frag_files):
-            if cancel_event and cancel_event.is_set():
+            if disconnected or (cancel_event and cancel_event.is_set()):
                 break
             if pause_event and pause_event.is_set():
                 if progress_cb:
@@ -614,16 +849,81 @@ class DefragExecutor:
             preferred = zone_starts.get(f.group, 0) if target_files is None else 0
             gap = free_idx.find_nearest_gap(f.cluster_count, preferred)
             if gap < 0:
-                prob = ProblematicFile(
-                    path=f.path,
-                    size_bytes=f.size_bytes,
-                    fragments=f.fragment_count,
-                    win32_error=112,
-                    reason_code="YETERSIZ_BOS_ALAN",
-                    reason_detail="Dosyayı tek parça birleştirmek için yeterli bitişik boş alan yok.",
-                    lcn_start=src_lcn,
-                )
-                errors.append(prob)
+                # Consolidate fragmented giant files into the largest available free gaps
+                old_exts = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                spans = get_allocated_vcn_spans(f.extents)
+                consolidated_any = False
+                for span_vcn, span_len in spans:
+                    if disconnected or (cancel_event and cancel_event.is_set()):
+                        break
+                    vcn = span_vcn
+                    rem = span_len
+                    while rem > 0 and f.fragment_count > 1:
+                        lg_gap, lg_len = free_idx.find_largest_gap(min_len=min(64, rem))
+                        if lg_gap < 0 or lg_len <= 0:
+                            break
+                        move_len = min(rem, lg_len)
+                        cur_segs = extract_vcn_slice_lcns(f.extents, vcn, move_len)
+                        if len(cur_segs) <= 1:
+                            vcn += move_len
+                            rem -= move_len
+                            continue
+                        ok_s, prob_s = self.backend.move_file_vcn_slice(f, vcn, move_len, lg_gap)
+                        if ok_s:
+                            for olcn, olen in cur_segs:
+                                free_idx.mark_free(olcn, olen)
+                            free_idx.mark_allocated(lg_gap, move_len)
+                            consolidated_any = True
+                            vcn += move_len
+                            rem -= move_len
+                        else:
+                            if prob_s is not None:
+                                errors.append(prob_s)
+                                if win32_api.is_drive_disconnect_error(prob_s.win32_error):
+                                    disconnected = True
+                                    break
+                                if _is_target_collision_error(prob_s.win32_error):
+                                    free_idx.mark_allocated(lg_gap, move_len)
+                                    continue
+                            break
+                if consolidated_any:
+                    moved_count += 1
+                    bytes_moved += f.size_bytes
+                elif not disconnected:
+                    errors.append(
+                        ProblematicFile(
+                            path=f.path,
+                            size_bytes=f.size_bytes,
+                            fragments=f.fragment_count,
+                            win32_error=112,
+                            reason_code="YETERSIZ_BOS_ALAN",
+                            reason_detail="Dosyayı tek parça birleştirmek için yeterli bitişik boş alan yok.",
+                            lcn_start=src_lcn,
+                        )
+                    )
+                elapsed = max(0.05, time.perf_counter() - t_start)
+                speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
+                remaining_bytes = max(0, total_bytes - bytes_moved)
+                eta_s = (remaining_bytes / (1024 * 1024)) / max(1.0, speed_mb_s) if speed_mb_s > 0.1 else 0.0
+                if progress_cb:
+                    progress_cb(
+                        DefragProgress(
+                            total_files=total_files,
+                            processed_files=idx + 1,
+                            moved_files=moved_count,
+                            failed_files=len(errors),
+                            bytes_moved=bytes_moved,
+                            total_bytes_to_move=total_bytes,
+                            current_file=f.path,
+                            source_lcn=src_lcn,
+                            target_lcn=f.start_lcn if consolidated_any else -1,
+                            speed_mb_s=speed_mb_s,
+                            eta_seconds=eta_s,
+                            is_paused=False,
+                            moved_file=f if consolidated_any else None,
+                            old_extents=old_exts if consolidated_any else None,
+                        )
+                    )
                 continue
 
             old_exts = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
@@ -636,6 +936,8 @@ class DefragExecutor:
                 bytes_moved += f.size_bytes
             elif prob is not None:
                 errors.append(prob)
+                if win32_api.is_drive_disconnect_error(prob.win32_error):
+                    disconnected = True
 
             elapsed = max(0.05, time.perf_counter() - t_start)
             speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
@@ -776,15 +1078,17 @@ class ZoneOptimizerExecutor:
 
         total_clusters = vinfo.total_clusters
         free_idx = FreeSpaceIndex.from_bitmap_bytes(self.backend.get_bitmap_bytes(), total_clusters)
-        locked_intervals = _build_locked_intervals(self.backend.files)
+        _reserve_mft_zone(free_idx, vinfo)
+        locked_intervals = _build_immovable_intervals(free_idx, self.backend.files, vinfo)
         extent_idx = ExtentIndex(self.backend.files)
 
         t_start = time.perf_counter()
         cursor = 0
         prev_group: FileGroup | None = None
+        disconnected = False
 
         for idx, f in enumerate(movable):
-            if cancel_event and cancel_event.is_set():
+            if disconnected or (cancel_event and cancel_event.is_set()):
                 break
             if pause_event and pause_event.is_set():
                 if progress_cb:
@@ -826,8 +1130,9 @@ class ZoneOptimizerExecutor:
             cl = f.cluster_count
             placed_ok = False
             skip_file = False
+            retries = 0
 
-            while not placed_ok and not skip_file:
+            while not placed_ok and not skip_file and not disconnected and retries < 6:
                 if cancel_event and cancel_event.is_set():
                     break
 
@@ -934,6 +1239,16 @@ class ZoneOptimizerExecutor:
                 if blocked_retry:
                     continue
 
+                if not free_idx.is_range_free(win_start, win_end):
+                    occ_iv = free_idx.first_occupied_in(win_start, win_end)
+                    if occ_iv is not None:
+                        locked_intervals = _merge_intervals(locked_intervals + [occ_iv])
+                        cursor = occ_iv[1]
+                    else:
+                        cursor = win_end
+                    retries += 1
+                    continue
+
                 # Window [cursor, cursor + cl) is now clear; place f!
                 src_lcn = f.start_lcn
                 old_exts = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
@@ -973,9 +1288,18 @@ class ZoneOptimizerExecutor:
                             )
                         )
                 else:
+                    if prob is not None and win32_api.is_drive_disconnect_error(prob.win32_error):
+                        errors.append(prob)
+                        disconnected = True
+                        break
+                    if prob is not None and _is_target_collision_error(prob.win32_error):
+                        locked_intervals = _merge_intervals(locked_intervals + [(win_start, win_end)])
+                        free_idx.mark_allocated(win_start, cl)
+                        cursor = win_end
+                        retries += 1
+                        continue
                     if prob is not None:
                         errors.append(prob)
-                    # Runtime lock or collision: advance cursor past this window and skip file
                     cursor = win_end
                     skip_file = True
 
@@ -1085,7 +1409,8 @@ class SlidingWindowPlacer:
         total_slices = sum((f.cluster_count + slice_clusters - 1) // slice_clusters for f in movable)
 
         free_idx = FreeSpaceIndex.from_bitmap_bytes(self.backend.get_bitmap_bytes(), total_clusters)
-        locked_intervals = _build_locked_intervals(self.backend.files)
+        _reserve_mft_zone(free_idx, vinfo)
+        locked_intervals = _build_immovable_intervals(free_idx, self.backend.files, vinfo)
         extent_idx = ExtentIndex(self.backend.files)
 
         processed_slices = 0
@@ -1094,209 +1419,238 @@ class SlidingWindowPlacer:
         first_placed_lcn: int | None = None
         placed_set: set[int] = set()
         evac_set: set[int] = set()
+        disconnected = False
 
         for f in movable:
-            if cancel_event and cancel_event.is_set():
+            if disconnected or (cancel_event and cancel_event.is_set()):
                 break
-            vcn = 0
-            while vcn < f.cluster_count:
-                if cancel_event and cancel_event.is_set():
+            spans = get_allocated_vcn_spans(f.extents)
+            if not spans:
+                spans = [(0, f.cluster_count)]
+            file_aborted = False
+            for span_vcn, span_len in spans:
+                if disconnected or file_aborted or (cancel_event and cancel_event.is_set()):
                     break
-                if pause_event and pause_event.is_set():
-                    if progress_cb:
-                        progress_cb(
-                            DefragProgress(
-                                total_files=total_slices,
-                                processed_files=processed_slices,
-                                moved_files=moved_slices,
-                                failed_files=len(report.errors),
-                                bytes_moved=bytes_moved,
-                                total_bytes_to_move=total_bytes,
-                                current_file=f.path,
-                                source_lcn=f.start_lcn,
-                                target_lcn=-1,
-                                speed_mb_s=0.0,
-                                eta_seconds=0.0,
-                                is_paused=True,
-                            )
-                        )
-                    while pause_event.is_set():
-                        if cancel_event and cancel_event.is_set():
-                            break
-                        time.sleep(0.15)
-                if cancel_event and cancel_event.is_set():
-                    break
-
-                chunk_len = min(slice_clusters, f.cluster_count - vcn)
-                cursor = ZoneOptimizerExecutor._advance_past_locked(locked_intervals, cursor, chunk_len)
-                if cursor + chunk_len > total_clusters:
-                    report.errors.append(
-                        ProblematicFile(
-                            path=f.path,
-                            size_bytes=f.size_bytes,
-                            fragments=f.fragment_count,
-                            win32_error=112,
-                            reason_code="YETERSIZ_BOS_ALAN",
-                            reason_detail="Hedef bölgede kalan dilimler için yeterli alan kalmadı.",
-                            lcn_start=cursor,
-                        )
-                    )
-                    break
-
-                # Check if this exact VCN slice is already contiguously at `cursor`
-                cur_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
-                if len(cur_segs) == 1 and cur_segs[0] == (cursor, chunk_len):
-                    if first_placed_lcn is None:
-                        first_placed_lcn = cursor
-                    placed_set.add(f.file_id)
-                    vcn += chunk_len
-                    cursor += chunk_len
-                    processed_slices += 1
-                    continue
-
-                win_start = cursor
-                win_end = cursor + chunk_len
-
-                # 1) Evacuate any self-overlapping VCN sub-slices of `f` out of [win_start, win_end)
-                self_ov = get_overlapping_vcn_slices(f.extents, win_start, win_end)
-                self_blocked = False
-                for ov_vcn, ov_len in self_ov:
-                    tmp_gap = free_idx.find_nearest_gap(
-                        ov_len,
-                        max(0, total_clusters - ov_len),
-                        forbidden_range=(set_start, win_end),
-                    )
-                    if tmp_gap < 0:
-                        tmp_gap = free_idx.find_nearest_gap(
-                            ov_len, 0, forbidden_range=(set_start, win_end)
-                        )
-                    if tmp_gap < 0:
-                        self_blocked = True
-                        break
-                    old_segs = extract_vcn_slice_lcns(f.extents, ov_vcn, ov_len)
-                    ok_s, prob_s = self.backend.move_file_vcn_slice(f, ov_vcn, ov_len, tmp_gap)
-                    if ok_s:
-                        for olcn, olen in old_segs:
-                            free_idx.mark_free(olcn, olen)
-                        free_idx.mark_allocated(tmp_gap, ov_len)
-                        extent_idx.remove_file(f, [Extent(ov_vcn, l, ln) for l, ln in old_segs])
-                        extent_idx.add_file(f)
-                    else:
-                        if prob_s is not None:
-                            report.errors.append(prob_s)
-                        self_blocked = True
-                        break
-
-                if self_blocked:
-                    cursor = win_end
-                    continue
-
-                # 2) Evacuate ONLY the intersecting VCN sub-slices of overlapping occupants
-                occupants = extent_idx.find_overlapping(win_start, win_end, exclude_id=f.file_id)
-                occ_blocked = False
-                for occ in occupants:
+                vcn = span_vcn
+                span_end = span_vcn + span_len
+                while vcn < span_end and not disconnected and not file_aborted:
                     if cancel_event and cancel_event.is_set():
                         break
-                    ov_slices = get_overlapping_vcn_slices(occ.extents, win_start, win_end)
-                    for ov_vcn, ov_len in ov_slices:
-                        evac_gap = free_idx.find_nearest_gap(
-                            ov_len,
-                            max(0, total_clusters - ov_len),
-                            forbidden_range=(set_start, max(protected_end, win_end)),
-                        )
-                        if evac_gap < 0:
-                            evac_gap = free_idx.find_nearest_gap(
-                                ov_len,
-                                max(0, total_clusters - ov_len),
-                                forbidden_range=(set_start, win_end),
-                            )
-                        if evac_gap < 0:
-                            report.errors.append(
-                                ProblematicFile(
-                                    path=occ.path,
-                                    size_bytes=occ.size_bytes,
-                                    fragments=occ.fragment_count,
-                                    win32_error=112,
-                                    reason_code="TAHLIYE_ALAN_YOK",
-                                    reason_detail="Dilim tahliyesi için yeterli boş alan bulunamadı.",
-                                    lcn_start=win_start,
+                    if pause_event and pause_event.is_set():
+                        if progress_cb:
+                            progress_cb(
+                                DefragProgress(
+                                    total_files=total_slices,
+                                    processed_files=processed_slices,
+                                    moved_files=moved_slices,
+                                    failed_files=len(report.errors),
+                                    bytes_moved=bytes_moved,
+                                    total_bytes_to_move=total_bytes,
+                                    current_file=f.path,
+                                    source_lcn=f.start_lcn,
+                                    target_lcn=-1,
+                                    speed_mb_s=0.0,
+                                    eta_seconds=0.0,
+                                    is_paused=True,
                                 )
                             )
-                            cursor = win_end
-                            occ_blocked = True
-                            break
-
-                        old_occ_segs = extract_vcn_slice_lcns(occ.extents, ov_vcn, ov_len)
-                        ok_o, prob_o = self.backend.move_file_vcn_slice(occ, ov_vcn, ov_len, evac_gap)
-                        if ok_o:
-                            for olcn, olen in old_occ_segs:
-                                free_idx.mark_free(olcn, olen)
-                            free_idx.mark_allocated(evac_gap, ov_len)
-                            extent_idx.remove_file(occ, [Extent(ov_vcn, l, ln) for l, ln in old_occ_segs])
-                            extent_idx.add_file(occ)
-                            evac_set.add(occ.file_id)
-                        else:
-                            if prob_o is not None:
-                                report.errors.append(prob_o)
-                            locked_intervals = _merge_intervals(
-                                locked_intervals + [(l, l + ln) for l, ln in old_occ_segs]
-                            )
-                            occ_blocked = True
-                            break
-                    if occ_blocked:
+                        while pause_event.is_set():
+                            if cancel_event and cancel_event.is_set():
+                                break
+                            time.sleep(0.15)
+                    if cancel_event and cancel_event.is_set():
                         break
 
-                if occ_blocked:
-                    continue
+                    want = min(slice_clusters, span_end - vcn)
+                    min_slice = min(want, max(1, min(slice_clusters // 16, 256)))
+                    slice_done = False
+                    last_prob: ProblematicFile | None = None
 
-                # 3) Move f's VCN slice [vcn, vcn + chunk_len) into `cursor`
-                old_exts_snapshot = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
-                old_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
-                src_lcn = old_segs[0][0] if old_segs else f.start_lcn
-                ok, prob = self.backend.move_file_vcn_slice(f, vcn, chunk_len, cursor)
-                if ok:
-                    for olcn, olen in old_segs:
-                        free_idx.mark_free(olcn, olen)
-                    free_idx.mark_allocated(cursor, chunk_len)
-                    extent_idx.remove_file(f, old_exts_snapshot)
-                    extent_idx.add_file(f)
-                    if first_placed_lcn is None:
-                        first_placed_lcn = cursor
-                    placed_set.add(f.file_id)
-                    moved_slices += 1
-                    bytes_moved += chunk_len * bpc
-                elif prob is not None:
-                    report.errors.append(prob)
-                    cursor = win_end
-                    break
-
-                processed_slices += 1
-                vcn += chunk_len
-                cursor += chunk_len
-
-                elapsed = max(0.05, time.perf_counter() - t0)
-                speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
-                rem_bytes = max(0, total_bytes - bytes_moved)
-                eta_s = (rem_bytes / (1024 * 1024)) / max(1.0, speed_mb_s) if speed_mb_s > 0.1 else 0.0
-                if progress_cb:
-                    progress_cb(
-                        DefragProgress(
-                            total_files=total_slices,
-                            processed_files=processed_slices,
-                            moved_files=moved_slices,
-                            failed_files=len(report.errors),
-                            bytes_moved=bytes_moved,
-                            total_bytes_to_move=total_bytes,
-                            current_file=f.path,
-                            source_lcn=src_lcn,
-                            target_lcn=win_start if ok else -1,
-                            speed_mb_s=speed_mb_s,
-                            eta_seconds=eta_s,
-                            is_paused=False,
-                            moved_file=f if ok else None,
-                            old_extents=old_exts_snapshot if ok else None,
+                    for _attempt in range(8):
+                        if disconnected or (cancel_event and cancel_event.is_set()):
+                            break
+                        win_start, chunk_len = _find_next_obstacle_free_span(
+                            locked_intervals, cursor, min_slice, want, total_clusters
                         )
-                    )
+                        if win_start < 0 and min_slice > 1:
+                            win_start, chunk_len = _find_next_obstacle_free_span(
+                                locked_intervals, cursor, 1, want, total_clusters
+                            )
+                        if win_start < 0:
+                            gap_s, gap_l = free_idx.find_largest_gap(min_len=1)
+                            if gap_s < 0 or gap_l <= 0:
+                                report.errors.append(
+                                    ProblematicFile(
+                                        path=f.path,
+                                        size_bytes=f.size_bytes,
+                                        fragments=f.fragment_count,
+                                        win32_error=112,
+                                        reason_code="YETERSIZ_BOS_ALAN",
+                                        reason_detail="Hedef bölgede kalan dilimler için yeterli alan kalmadı.",
+                                        lcn_start=cursor,
+                                    )
+                                )
+                                file_aborted = True
+                                break
+                            win_start = gap_s
+                            chunk_len = min(want, gap_l)
+
+                        win_end = win_start + chunk_len
+                        cur_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
+                        if len(cur_segs) == 1 and cur_segs[0] == (win_start, chunk_len):
+                            if first_placed_lcn is None:
+                                first_placed_lcn = win_start
+                            placed_set.add(f.file_id)
+                            vcn += chunk_len
+                            cursor = win_end
+                            processed_slices += 1
+                            slice_done = True
+                            break
+
+                        # 1) Evacuate self-overlapping VCN sub-slices out of [win_start, win_end)
+                        self_ov = get_overlapping_vcn_slices(f.extents, win_start, win_end)
+                        self_blocked = False
+                        for ov_vcn, ov_len in self_ov:
+                            ok_s, errs_s, disc_s = _evacuate_vcn_range_chunked(
+                                self.backend,
+                                f,
+                                ov_vcn,
+                                ov_len,
+                                free_idx,
+                                extent_idx,
+                                total_clusters,
+                                forbidden_range=(set_start, win_end),
+                                prefer_lcn=max(0, total_clusters - ov_len),
+                            )
+                            if errs_s:
+                                report.errors.extend(errs_s)
+                            if disc_s:
+                                disconnected = True
+                                break
+                            if not ok_s:
+                                self_blocked = True
+                                break
+                        if disconnected:
+                            break
+                        if self_blocked:
+                            cursor = win_end
+                            continue
+
+                        # 2) Evacuate overlapping occupants
+                        occupants = extent_idx.find_overlapping(win_start, win_end, exclude_id=f.file_id)
+                        occ_blocked = False
+                        for occ in occupants:
+                            if cancel_event and cancel_event.is_set():
+                                break
+                            ov_slices = get_overlapping_vcn_slices(occ.extents, win_start, win_end)
+                            for ov_vcn, ov_len in ov_slices:
+                                ok_o, errs_o, disc_o = _evacuate_vcn_range_chunked(
+                                    self.backend,
+                                    occ,
+                                    ov_vcn,
+                                    ov_len,
+                                    free_idx,
+                                    extent_idx,
+                                    total_clusters,
+                                    forbidden_range=(set_start, max(protected_end, win_end)),
+                                    prefer_lcn=max(0, total_clusters - ov_len),
+                                )
+                                if errs_o:
+                                    report.errors.extend(errs_o)
+                                if disc_o:
+                                    disconnected = True
+                                    break
+                                if ok_o:
+                                    evac_set.add(occ.file_id)
+                                else:
+                                    occ_segs = extract_vcn_slice_lcns(occ.extents, ov_vcn, ov_len)
+                                    locked_intervals = _merge_intervals(
+                                        locked_intervals + [(l, l + ln) for l, ln in occ_segs]
+                                    )
+                                    occ_blocked = True
+                                    break
+                            if occ_blocked or disconnected:
+                                break
+                        if disconnected:
+                            break
+                        if occ_blocked:
+                            continue
+
+                        if not free_idx.is_range_free(win_start, win_end):
+                            occ_iv = free_idx.first_occupied_in(win_start, win_end)
+                            if occ_iv is not None:
+                                locked_intervals = _merge_intervals(locked_intervals + [occ_iv])
+                                cursor = occ_iv[1]
+                            else:
+                                cursor = win_end
+                            continue
+
+                        # 3) Move f's VCN slice [vcn, vcn + chunk_len) into win_start
+                        old_exts_snapshot = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                        old_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
+                        src_lcn = old_segs[0][0] if old_segs else f.start_lcn
+                        ok, prob = self.backend.move_file_vcn_slice(f, vcn, chunk_len, win_start)
+                        if ok:
+                            for olcn, olen in old_segs:
+                                free_idx.mark_free(olcn, olen)
+                            free_idx.mark_allocated(win_start, chunk_len)
+                            extent_idx.remove_file(f, old_exts_snapshot)
+                            extent_idx.add_file(f)
+                            if first_placed_lcn is None:
+                                first_placed_lcn = win_start
+                            placed_set.add(f.file_id)
+                            moved_slices += 1
+                            bytes_moved += chunk_len * bpc
+                            processed_slices += 1
+                            vcn += chunk_len
+                            cursor = win_end
+                            slice_done = True
+
+                            elapsed = max(0.05, time.perf_counter() - t0)
+                            speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
+                            rem_bytes = max(0, total_bytes - bytes_moved)
+                            eta_s = (rem_bytes / (1024 * 1024)) / max(1.0, speed_mb_s) if speed_mb_s > 0.1 else 0.0
+                            if progress_cb:
+                                progress_cb(
+                                    DefragProgress(
+                                        total_files=total_slices,
+                                        processed_files=processed_slices,
+                                        moved_files=moved_slices,
+                                        failed_files=len(report.errors),
+                                        bytes_moved=bytes_moved,
+                                        total_bytes_to_move=total_bytes,
+                                        current_file=f.path,
+                                        source_lcn=src_lcn,
+                                        target_lcn=win_start,
+                                        speed_mb_s=speed_mb_s,
+                                        eta_seconds=eta_s,
+                                        is_paused=False,
+                                        moved_file=f,
+                                        old_extents=old_exts_snapshot,
+                                    )
+                                )
+                            break
+
+                        if prob is not None and win32_api.is_drive_disconnect_error(prob.win32_error):
+                            report.errors.append(prob)
+                            disconnected = True
+                            break
+                        if prob is not None and _is_target_collision_error(prob.win32_error):
+                            last_prob = prob
+                            locked_intervals = _merge_intervals(locked_intervals + [(win_start, win_end)])
+                            free_idx.mark_allocated(win_start, chunk_len)
+                            cursor = win_end
+                            continue
+                        if prob is not None:
+                            report.errors.append(prob)
+                        file_aborted = True
+                        break
+
+                    if not slice_done and not disconnected and not file_aborted:
+                        if last_prob is not None:
+                            report.errors.append(last_prob)
+                        vcn += want
+                        processed_slices += 1
 
         report.placed_files = [f for f in movable if f.file_id in placed_set]
         by_id = {f.file_id: f for f in self.backend.files}
@@ -1421,7 +1775,8 @@ class SmartThreePhaseOptimizer:
         )
 
         free_idx = FreeSpaceIndex.from_bitmap_bytes(self.backend.get_bitmap_bytes(), total_clusters)
-        locked_intervals = _build_locked_intervals(self.backend.files)
+        _reserve_mft_zone(free_idx, vinfo)
+        locked_intervals = _build_immovable_intervals(free_idx, self.backend.files, vinfo)
         extent_idx = ExtentIndex(self.backend.files)
 
         t_start = time.perf_counter()
@@ -1553,148 +1908,176 @@ class SmartThreePhaseOptimizer:
                     cursor = next_row
             prev_folder = cur_folder
 
-            vcn = 0
-            while vcn < f.cluster_count and not disconnected:
-                if check_pause_cancel(f.path, f.start_lcn, phase2):
+            spans = get_allocated_vcn_spans(f.extents)
+            if not spans:
+                spans = [(0, f.cluster_count)]
+            file_aborted = False
+
+            for span_vcn, span_len in spans:
+                if disconnected or file_aborted or (cancel_event and cancel_event.is_set()):
                     break
-                chunk_len = min(slice_clusters, f.cluster_count - vcn)
-                cursor = ZoneOptimizerExecutor._advance_past_locked(locked_intervals, cursor, chunk_len)
-                if cursor + chunk_len > total_clusters:
-                    break
-
-                cur_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
-                if len(cur_segs) == 1 and cur_segs[0] == (cursor, chunk_len):
-                    vcn += chunk_len
-                    cursor += chunk_len
-                    continue
-
-                win_start = cursor
-                win_end = cursor + chunk_len
-
-                # Self-overlap evacuation
-                self_ov = get_overlapping_vcn_slices(f.extents, win_start, win_end)
-                self_blocked = False
-                for ov_vcn, ov_len in self_ov:
-                    tmp_gap = free_idx.find_nearest_gap(
-                        ov_len,
-                        max(0, total_clusters - ov_len),
-                        forbidden_range=(0, win_end),
-                    )
-                    if tmp_gap < 0:
-                        self_blocked = True
+                vcn = span_vcn
+                span_end = span_vcn + span_len
+                while vcn < span_end and not disconnected and not file_aborted:
+                    if check_pause_cancel(f.path, f.start_lcn, phase2):
                         break
-                    old_exts_s = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
-                    old_segs = extract_vcn_slice_lcns(f.extents, ov_vcn, ov_len)
-                    ok_s, prob_s = self.backend.move_file_vcn_slice(f, ov_vcn, ov_len, tmp_gap)
-                    if ok_s:
-                        for olcn, olen in old_segs:
-                            free_idx.mark_free(olcn, olen)
-                        free_idx.mark_allocated(tmp_gap, ov_len)
-                        extent_idx.remove_file(f, old_exts_s)
-                        extent_idx.add_file(f)
-                    else:
-                        if prob_s is not None:
-                            errors.append(prob_s)
-                            if win32_api.is_drive_disconnect_error(prob_s.win32_error):
+                    want = min(slice_clusters, span_end - vcn)
+                    min_slice = min(want, max(1, min(slice_clusters // 16, 256)))
+                    slice_done = False
+                    last_prob: ProblematicFile | None = None
+
+                    for _attempt in range(8):
+                        if disconnected or (cancel_event and cancel_event.is_set()):
+                            break
+                        win_start, chunk_len = _find_next_obstacle_free_span(
+                            locked_intervals, cursor, min_slice, want, total_clusters
+                        )
+                        if win_start < 0 and min_slice > 1:
+                            win_start, chunk_len = _find_next_obstacle_free_span(
+                                locked_intervals, cursor, 1, want, total_clusters
+                            )
+                        if win_start < 0:
+                            gap_s, gap_l = free_idx.find_largest_gap(min_len=1)
+                            if gap_s < 0 or gap_l <= 0:
+                                file_aborted = True
+                                break
+                            win_start = gap_s
+                            chunk_len = min(want, gap_l)
+
+                        win_end = win_start + chunk_len
+                        cur_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
+                        if len(cur_segs) == 1 and cur_segs[0] == (win_start, chunk_len):
+                            vcn += chunk_len
+                            cursor = win_end
+                            slice_done = True
+                            break
+
+                        # Self-overlap evacuation
+                        self_ov = get_overlapping_vcn_slices(f.extents, win_start, win_end)
+                        self_blocked = False
+                        for ov_vcn, ov_len in self_ov:
+                            ok_s, errs_s, disc_s = _evacuate_vcn_range_chunked(
+                                self.backend,
+                                f,
+                                ov_vcn,
+                                ov_len,
+                                free_idx,
+                                extent_idx,
+                                total_clusters,
+                                forbidden_range=(0, win_end),
+                                prefer_lcn=max(0, total_clusters - ov_len),
+                            )
+                            if errs_s:
+                                errors.extend(errs_s)
+                            if disc_s:
                                 disconnected = True
                                 break
-                        self_blocked = True
-                        break
+                            if not ok_s:
+                                self_blocked = True
+                                break
 
-                if disconnected:
-                    break
-                if self_blocked:
-                    cursor = win_end
-                    continue
-
-                # Slice-level occupant evacuation
-                occupants = extent_idx.find_overlapping(win_start, win_end, exclude_id=f.file_id)
-                occ_blocked = False
-                for occ in occupants:
-                    if check_pause_cancel(occ.path, occ.start_lcn, phase2):
-                        break
-                    ov_slices = get_overlapping_vcn_slices(occ.extents, win_start, win_end)
-                    for ov_vcn, ov_len in ov_slices:
-                        evac_gap = free_idx.find_nearest_gap(
-                            ov_len,
-                            max(0, total_clusters - ov_len),
-                            forbidden_range=(0, max(big_zone_end, win_end)),
-                        )
-                        if evac_gap < 0:
-                            evac_gap = free_idx.find_nearest_gap(
-                                ov_len,
-                                max(0, total_clusters - ov_len),
-                                forbidden_range=(0, win_end),
-                            )
-                        if evac_gap < 0:
-                            errors.append(
-                                ProblematicFile(
-                                    path=occ.path,
-                                    size_bytes=occ.size_bytes,
-                                    fragments=occ.fragment_count,
-                                    win32_error=112,
-                                    reason_code="TAHLIYE_ALAN_YOK",
-                                    reason_detail="Dilim tahliyesi için boşluk kalmadı.",
-                                    lcn_start=win_start,
-                                )
-                            )
-                            cursor = win_end
-                            occ_blocked = True
+                        if disconnected:
                             break
+                        if self_blocked:
+                            cursor = win_end
+                            continue
 
-                        old_occ_exts = [Extent(e.vcn, e.lcn, e.length) for e in occ.extents]
-                        old_occ_segs = extract_vcn_slice_lcns(occ.extents, ov_vcn, ov_len)
-                        ok_o, prob_o = self.backend.move_file_vcn_slice(occ, ov_vcn, ov_len, evac_gap)
-                        if ok_o:
-                            for olcn, olen in old_occ_segs:
-                                free_idx.mark_free(olcn, olen)
-                            free_idx.mark_allocated(evac_gap, ov_len)
-                            extent_idx.remove_file(occ, old_occ_exts)
-                            extent_idx.add_file(occ)
-                            emit_prog(occ.path, old_occ_segs[0][0] if old_occ_segs else -1, evac_gap, phase2, moved_f=occ, old_exts=old_occ_exts)
-                        else:
-                            if prob_o is not None:
-                                errors.append(prob_o)
-                                if win32_api.is_drive_disconnect_error(prob_o.win32_error):
+                        # Slice-level occupant evacuation
+                        occupants = extent_idx.find_overlapping(win_start, win_end, exclude_id=f.file_id)
+                        occ_blocked = False
+                        for occ in occupants:
+                            if check_pause_cancel(occ.path, occ.start_lcn, phase2):
+                                break
+                            ov_slices = get_overlapping_vcn_slices(occ.extents, win_start, win_end)
+                            for ov_vcn, ov_len in ov_slices:
+                                prev_occ_exts = [Extent(e.vcn, e.lcn, e.length) for e in occ.extents]
+                                old_occ_segs = extract_vcn_slice_lcns(occ.extents, ov_vcn, ov_len)
+                                ok_o, errs_o, disc_o = _evacuate_vcn_range_chunked(
+                                    self.backend,
+                                    occ,
+                                    ov_vcn,
+                                    ov_len,
+                                    free_idx,
+                                    extent_idx,
+                                    total_clusters,
+                                    forbidden_range=(0, max(big_zone_end, win_end)),
+                                    prefer_lcn=max(0, total_clusters - ov_len),
+                                )
+                                if errs_o:
+                                    errors.extend(errs_o)
+                                if disc_o:
                                     disconnected = True
                                     break
-                            locked_intervals = _merge_intervals(
-                                locked_intervals + [(l, l + ln) for l, ln in old_occ_segs]
-                            )
-                            occ_blocked = True
+                                if ok_o:
+                                    emit_prog(
+                                        occ.path,
+                                        old_occ_segs[0][0] if old_occ_segs else -1,
+                                        occ.start_lcn,
+                                        phase2,
+                                        moved_f=occ,
+                                        old_exts=prev_occ_exts,
+                                    )
+                                else:
+                                    locked_intervals = _merge_intervals(
+                                        locked_intervals + [(l, l + ln) for l, ln in old_occ_segs]
+                                    )
+                                    occ_blocked = True
+                                    break
+                            if occ_blocked or disconnected:
+                                break
+
+                        if disconnected:
                             break
-                    if occ_blocked or disconnected:
+                        if occ_blocked:
+                            continue
+
+                        if not free_idx.is_range_free(win_start, win_end):
+                            occ_iv = free_idx.first_occupied_in(win_start, win_end)
+                            if occ_iv is not None:
+                                locked_intervals = _merge_intervals(locked_intervals + [occ_iv])
+                                cursor = occ_iv[1]
+                            else:
+                                cursor = win_end
+                            continue
+
+                        # Place large slice at win_start
+                        old_exts_snap = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                        old_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
+                        src_lcn = old_segs[0][0] if old_segs else f.start_lcn
+                        ok, prob = self.backend.move_file_vcn_slice(f, vcn, chunk_len, win_start)
+                        if ok:
+                            for olcn, olen in old_segs:
+                                free_idx.mark_free(olcn, olen)
+                            free_idx.mark_allocated(win_start, chunk_len)
+                            extent_idx.remove_file(f, old_exts_snap)
+                            extent_idx.add_file(f)
+                            moved_count += 1
+                            bytes_moved += chunk_len * bpc
+                            emit_prog(f.path, src_lcn, win_start, phase2, moved_f=f, old_exts=old_exts_snap)
+                            vcn += chunk_len
+                            cursor = win_end
+                            slice_done = True
+                            break
+
+                        if prob is not None and win32_api.is_drive_disconnect_error(prob.win32_error):
+                            errors.append(prob)
+                            disconnected = True
+                            break
+                        if prob is not None and _is_target_collision_error(prob.win32_error):
+                            last_prob = prob
+                            locked_intervals = _merge_intervals(locked_intervals + [(win_start, win_end)])
+                            free_idx.mark_allocated(win_start, chunk_len)
+                            cursor = win_end
+                            continue
+                        if prob is not None:
+                            errors.append(prob)
+                        file_aborted = True
                         break
 
-                if disconnected:
-                    break
-                if occ_blocked:
-                    continue
-
-                # Place large slice at cursor
-                old_exts_snap = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
-                old_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
-                src_lcn = old_segs[0][0] if old_segs else f.start_lcn
-                ok, prob = self.backend.move_file_vcn_slice(f, vcn, chunk_len, cursor)
-                if ok:
-                    for olcn, olen in old_segs:
-                        free_idx.mark_free(olcn, olen)
-                    free_idx.mark_allocated(cursor, chunk_len)
-                    extent_idx.remove_file(f, old_exts_snap)
-                    extent_idx.add_file(f)
-                    moved_count += 1
-                    bytes_moved += chunk_len * bpc
-                    emit_prog(f.path, src_lcn, win_start, phase2, moved_f=f, old_exts=old_exts_snap)
-                elif prob is not None:
-                    errors.append(prob)
-                    if win32_api.is_drive_disconnect_error(prob.win32_error):
-                        disconnected = True
-                        break
-                    cursor = win_end
-                    break
-
-                vcn += chunk_len
-                cursor += chunk_len
+                    if not slice_done and not disconnected and not file_aborted:
+                        if last_prob is not None:
+                            errors.append(last_prob)
+                        vcn += want
 
             processed_steps += 1
             if disconnected or (cancel_event and cancel_event.is_set()):
@@ -1721,7 +2104,8 @@ class SmartThreePhaseOptimizer:
             cl = f.cluster_count
             placed_ok = False
             skip_file = False
-            while not placed_ok and not skip_file and not disconnected:
+            retries = 0
+            while not placed_ok and not skip_file and not disconnected and retries < 6:
                 if check_pause_cancel(f.path, f.start_lcn, phase3):
                     break
                 cursor = ZoneOptimizerExecutor._advance_past_locked(locked_intervals, cursor, cl)
@@ -1757,11 +2141,16 @@ class SmartThreePhaseOptimizer:
                             free_idx.mark_free(e.lcn, e.length)
                         free_idx.mark_allocated(tmp_gap, cl)
                     else:
+                        if prob_t is not None and win32_api.is_drive_disconnect_error(prob_t.win32_error):
+                            errors.append(prob_t)
+                            disconnected = True
+                            break
+                        if prob_t is not None and _is_target_collision_error(prob_t.win32_error):
+                            free_idx.mark_allocated(tmp_gap, cl)
+                            retries += 1
+                            continue
                         if prob_t is not None:
                             errors.append(prob_t)
-                            if win32_api.is_drive_disconnect_error(prob_t.win32_error):
-                                disconnected = True
-                                break
                         skip_file = True
                         break
 
@@ -1791,11 +2180,12 @@ class SmartThreePhaseOptimizer:
                         free_idx.mark_allocated(evac_gap, occ.cluster_count)
                         emit_prog(occ.path, old_occ[0].lcn if old_occ else -1, evac_gap, phase3, moved_f=occ, old_exts=old_occ)
                     else:
+                        if prob_o is not None and win32_api.is_drive_disconnect_error(prob_o.win32_error):
+                            errors.append(prob_o)
+                            disconnected = True
+                            break
                         if prob_o is not None:
                             errors.append(prob_o)
-                            if win32_api.is_drive_disconnect_error(prob_o.win32_error):
-                                disconnected = True
-                                break
                         locked_intervals = _merge_intervals(
                             locked_intervals + [(e.lcn, e.lcn + e.length) for e in occ.extents if e.lcn >= 0]
                         )
@@ -1805,6 +2195,16 @@ class SmartThreePhaseOptimizer:
                 if disconnected:
                     break
                 if blocked_retry:
+                    continue
+
+                if not free_idx.is_range_free(win_start, win_end):
+                    occ_iv = free_idx.first_occupied_in(win_start, win_end)
+                    if occ_iv is not None:
+                        locked_intervals = _merge_intervals(locked_intervals + [occ_iv])
+                        cursor = occ_iv[1]
+                    else:
+                        cursor = win_end
+                    retries += 1
                     continue
 
                 src_lcn = f.start_lcn
@@ -1823,13 +2223,42 @@ class SmartThreePhaseOptimizer:
                     processed_steps += 1
                     emit_prog(f.path, src_lcn, win_start, phase3, moved_f=f, old_exts=old_exts)
                 else:
+                    if prob is not None and win32_api.is_drive_disconnect_error(prob.win32_error):
+                        errors.append(prob)
+                        disconnected = True
+                        break
+                    if prob is not None and _is_target_collision_error(prob.win32_error):
+                        locked_intervals = _merge_intervals(locked_intervals + [(win_start, win_end)])
+                        free_idx.mark_allocated(win_start, cl)
+                        cursor = win_end
+                        retries += 1
+                        continue
                     if prob is not None:
                         errors.append(prob)
-                        if win32_api.is_drive_disconnect_error(prob.win32_error):
-                            disconnected = True
-                            break
                     cursor = win_end
                     skip_file = True
+
+            # Fallback: if cursor packing hit end/retries but file is still fragmented, defragment into nearest gap
+            if not placed_ok and not disconnected and f.is_fragmented:
+                gap = free_idx.find_nearest_gap(cl, min(cursor, max(0, total_clusters - cl)))
+                if gap >= 0:
+                    src_lcn = f.start_lcn
+                    old_exts = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                    ok_fb, prob_fb = self.backend.move_file_to_lcn(f, gap)
+                    if ok_fb:
+                        extent_idx.remove_file(f, old_exts)
+                        extent_idx.add_file(f)
+                        for e in old_exts:
+                            free_idx.mark_free(e.lcn, e.length)
+                        free_idx.mark_allocated(gap, cl)
+                        moved_count += 1
+                        bytes_moved += f.size_bytes
+                        placed_ok = True
+                        processed_steps += 1
+                        emit_prog(f.path, src_lcn, gap, phase3, moved_f=f, old_exts=old_exts)
+                    elif prob_fb is not None and win32_api.is_drive_disconnect_error(prob_fb.win32_error):
+                        errors.append(prob_fb)
+                        disconnected = True
 
             if not placed_ok and not disconnected:
                 processed_steps += 1

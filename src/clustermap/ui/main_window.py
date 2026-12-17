@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import datetime
 import os
 import subprocess
@@ -670,6 +671,11 @@ class MainWindow(QMainWindow):
         )
         self._telemetry_lbl.setText("")
         self._log(f"Defrag bitti: {moved} başarılı, {len(errors)} başarısız.")
+        if errors:
+            breakdown = ", ".join(
+                f"{code}={cnt}" for code, cnt in Counter(e.reason_code for e in errors).most_common(6)
+            )
+            self._log(f"Hata dökümü: {breakdown}")
 
         if any(win32_api.is_drive_disconnect_error(e.win32_error) for e in errors):
             QMessageBox.warning(

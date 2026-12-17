@@ -260,6 +260,28 @@ def get_overlapping_vcn_slices(
     return slices
 
 
+def get_allocated_vcn_spans(extents: list[Extent]) -> list[tuple[int, int]]:
+    """Return coalesced contiguous (start_vcn, total_len) runs for allocated extents."""
+    valid = sorted(
+        (ext for ext in extents if ext.lcn >= 0 and ext.length > 0),
+        key=lambda e: e.vcn,
+    )
+    if not valid:
+        return []
+    spans: list[tuple[int, int]] = []
+    cur_vcn = valid[0].vcn
+    cur_len = valid[0].length
+    for ext in valid[1:]:
+        if ext.vcn == cur_vcn + cur_len:
+            cur_len += ext.length
+        else:
+            spans.append((cur_vcn, cur_len))
+            cur_vcn = ext.vcn
+            cur_len = ext.length
+    spans.append((cur_vcn, cur_len))
+    return spans
+
+
 @dataclass(slots=True)
 class FileEntry:
     """Tracked file on an NTFS or simulated volume."""

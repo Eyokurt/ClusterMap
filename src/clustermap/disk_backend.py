@@ -22,6 +22,7 @@ from clustermap.models import (
     apply_slice_move_to_extents,
     classify_file,
     extract_vcn_slice_lcns,
+    get_allocated_vcn_spans,
     is_recycle_bin_path,
 )
 from clustermap.speed_model import HddSpeedModel
@@ -106,6 +107,7 @@ class SimulatedHddBackend(DiskBackend):
         self._volume_info: VolumeInfo | None = None
         self._rng = random.Random(seed)
         self._lock = threading.Lock()
+        self._enforce_mft_zone: bool = False
 
     @property
     def volume_info(self) -> VolumeInfo | None:
@@ -127,6 +129,55 @@ class SimulatedHddBackend(DiskBackend):
         self._bitmap[lcn : lcn + length] = 1
         self._owner[lcn : lcn + length] = file_id
         return True
+
+    def seed_unmapped_clusters(self, start_lcn: int, length: int) -> None:
+        """Mark [start_lcn, start_lcn + length) occupied in bitmap without a FileEntry owner."""
+        with self._lock:
+            end_lcn = min(self._total_clusters, max(0, start_lcn + length))
+            s = max(0, start_lcn)
+            if end_lcn <= s:
+                return
+            self._bitmap[s:end_lcn] = 1
+            self._owner[s:end_lcn] = -1
+            if self._volume_info is not None:
+                used_cl = int(np.count_nonzero(self._bitmap))
+                self._volume_info.free_bytes = (
+                    self._total_clusters - used_cl
+                ) * self._bytes_per_cluster
+
+    def _check_target_obstacles(
+        self, file_entry: FileEntry, target_lcn: int, cl: int
+    ) -> ProblematicFile | None:
+        """Reject moves into unmapped occupied bitmap clusters or enforced $MFT zone."""
+        t_end = target_lcn + cl
+        if self._enforce_mft_zone and self._volume_info is not None:
+            mz_s = self._volume_info.mft_zone_start
+            mz_e = self._volume_info.mft_zone_end
+            if 0 <= mz_s < mz_e and target_lcn < mz_e and t_end > mz_s:
+                code_str, detail = win32_api.describe_win32_error(87)
+                return ProblematicFile(
+                    path=file_entry.path,
+                    size_bytes=file_entry.size_bytes,
+                    fragments=file_entry.fragment_count,
+                    win32_error=87,
+                    reason_code=code_str,
+                    reason_detail=f"Hedef $MFT bölgesi [{mz_s}, {mz_e}) ile çakışıyor: {detail}",
+                    lcn_start=target_lcn,
+                )
+        bm_slice = self._bitmap[target_lcn:t_end]
+        own_slice = self._owner[target_lcn:t_end]
+        if np.any((bm_slice == 1) & (own_slice == -1)):
+            code_str, detail = win32_api.describe_win32_error(183)
+            return ProblematicFile(
+                path=file_entry.path,
+                size_bytes=file_entry.size_bytes,
+                fragments=file_entry.fragment_count,
+                win32_error=183,
+                reason_code=code_str,
+                reason_detail=f"Hedef bölgede eşlenmemiş NTFS meta/dizin kümesi var: {detail}",
+                lcn_start=target_lcn,
+            )
+        return None
 
     def _find_free_gap(self, length: int, start_hint: int = 0) -> int:
         """Find first contiguous free run of `length` clusters starting at `start_hint`."""
@@ -397,7 +448,7 @@ class SimulatedHddBackend(DiskBackend):
                     ),
                 )
 
-            # Check collision against other files
+            # Check collision against other files, unmapped bitmap clusters, or MFT zone
             target_owners = self._owner[target_lcn : target_lcn + cl]
             blocking = target_owners[(target_owners != -1) & (target_owners != file_entry.file_id)]
             if len(blocking) > 0:
@@ -414,6 +465,9 @@ class SimulatedHddBackend(DiskBackend):
                         lcn_start=target_lcn,
                     ),
                 )
+            obs_err = self._check_target_obstacles(file_entry, target_lcn, cl)
+            if obs_err is not None:
+                return (False, obs_err)
 
             # Clear old extents and assign new contiguous extent
             for ext in file_entry.extents:
@@ -467,7 +521,7 @@ class SimulatedHddBackend(DiskBackend):
             old_segs = extract_vcn_slice_lcns(file_entry.extents, start_vcn, cluster_count)
             old_set_ranges = old_segs
 
-            # Check collision against other files AND against own clusters outside this VCN slice
+            # Check collision against other files, unmapped bitmap clusters, MFT zone, and self
             target_owners = self._owner[target_lcn : target_lcn + cluster_count]
             other_blocking = target_owners[(target_owners != -1) & (target_owners != file_entry.file_id)]
             if len(other_blocking) > 0:
@@ -484,6 +538,9 @@ class SimulatedHddBackend(DiskBackend):
                         lcn_start=target_lcn,
                     ),
                 )
+            obs_err = self._check_target_obstacles(file_entry, target_lcn, cluster_count)
+            if obs_err is not None:
+                return (False, obs_err)
 
             # Check if target overlaps any cluster of THIS file outside the slice being moved
             if np.any(target_owners == file_entry.file_id):
@@ -825,28 +882,46 @@ class WindowsNtfsBackend(DiskBackend):
     ) -> tuple[bool, ProblematicFile | None]:
         with self._vol_lock:
             handle = self._ensure_handle()
+            bpc = self._volume_info.bytes_per_cluster if self._volume_info else 4096
+            max_chunk = max(1, (64 * 1024 * 1024) // max(1, bpc))
+            spans = get_allocated_vcn_spans(file_entry.extents)
+            if not spans and file_entry.cluster_count > 0:
+                spans = [(0, file_entry.cluster_count)]
+
             cursor_lcn = target_lcn
-            for ext in file_entry.extents:
-                ok, err = win32_api.move_file_extents(
-                    handle,
-                    file_entry.path,
-                    starting_vcn=ext.vcn,
-                    target_lcn=cursor_lcn,
-                    cluster_count=ext.length,
-                )
-                if not ok:
-                    code_str, detail = win32_api.describe_win32_error(err)
-                    prob = ProblematicFile(
-                        path=file_entry.path,
-                        size_bytes=file_entry.size_bytes,
-                        fragments=file_entry.fragment_count,
-                        win32_error=err,
-                        reason_code=code_str,
-                        reason_detail=detail,
-                        lcn_start=cursor_lcn,
+            moved_any = False
+            for span_vcn, span_len in spans:
+                vcn = span_vcn
+                remaining = span_len
+                while remaining > 0:
+                    chunk = min(max_chunk, remaining)
+                    ok, err = win32_api.move_file_extents(
+                        handle,
+                        file_entry.path,
+                        starting_vcn=vcn,
+                        target_lcn=cursor_lcn,
+                        cluster_count=chunk,
                     )
-                    return (False, prob)
-                cursor_lcn += ext.length
+                    if not ok:
+                        if moved_any:
+                            new_exts, q_err = win32_api.get_file_extents(file_entry.path)
+                            if q_err is None and new_exts:
+                                file_entry.extents = new_exts
+                        code_str, detail = win32_api.describe_win32_error(err)
+                        prob = ProblematicFile(
+                            path=file_entry.path,
+                            size_bytes=file_entry.size_bytes,
+                            fragments=file_entry.fragment_count,
+                            win32_error=err,
+                            reason_code=code_str,
+                            reason_detail=detail,
+                            lcn_start=cursor_lcn,
+                        )
+                        return (False, prob)
+                    moved_any = True
+                    vcn += chunk
+                    cursor_lcn += chunk
+                    remaining -= chunk
 
             # Re-query NTFS to verify exact post-move extents
             new_extents, q_err = win32_api.get_file_extents(file_entry.path)

@@ -378,9 +378,9 @@ def read_mft_volume(
         is_meta = r_num < 16 or lower_name in _LOCKED_SYSTEM_NAMES
         is_sys = (
             is_meta
-            or parsed.is_system_attr
             or "\\windows\\" in lower_path
             or "\\system volume information\\" in lower_path
+            or "\\$extend\\" in lower_path
         )
         is_locked = is_meta
         lock_reason = ""
