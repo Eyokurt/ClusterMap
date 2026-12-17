@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import threading
 
 import numpy as np
@@ -246,3 +247,77 @@ def test_three_phase_groups_top_folders_treesize_order_without_splitting() -> No
     assert by_id[2].start_lcn < by_id[5].start_lcn < by_id[4].start_lcn
     # SmallVideos\notes\readme.txt must stay adjacent to SmallVideos\clips\part1.mp4 without splitting
     assert abs(by_id[3].start_lcn - by_id[2].end_lcn) <= 4 or abs(by_id[2].start_lcn - by_id[3].end_lcn) <= 4
+
+
+def test_three_phase_never_rewinds_cursor_or_overwrites_outer_folder() -> None:
+    """Verify Phase 2 never rewinds cursor into already-placed outer folders when space is tight."""
+    backend = SimulatedHddBackend()
+    vinfo = backend.scan()
+    backend._bitmap.fill(0)
+    backend._owner.fill(-1)
+    backend._files.clear()
+    backend._file_by_id.clear()
+
+    bpc = vinfo.bytes_per_cluster
+    # Reserve MFT zone safely in mid-disk and seed an unmapped obstacle inside BigA's outer zone
+    # so BigA leaves a small gap behind it, then put BigB + SmallInner filling the inner zone.
+    vinfo.mft_zone_start = 900
+    vinfo.mft_zone_end = 1100
+    backend.seed_unmapped_clusters(500, 120)
+
+    # BigA (largest: 1600 clusters) + BigB (1200 clusters) + SmallC (200 clusters)
+    # Plus fill almost all inner clusters [10_000..260_000) with unmapped clusters so
+    # find_largest_gap without forbidden_range=(0, cursor) would have jumped back into BigA's hole!
+    specs = [
+        (1, r"SIM:\BigA\pak1.bin", 900, FileGroup.GAME_ARCHIVE, 1_500),
+        (2, r"SIM:\BigA\pak2.bin", 700, FileGroup.GAME_ARCHIVE, 3_000),
+        (3, r"SIM:\BigB\vid1.mkv", 1200, FileGroup.VIDEO_MEDIA, 5_000),
+        (4, r"SIM:\SmallC\doc.pdf", 200, FileGroup.DOCUMENT_CODE, 200),
+    ]
+    for fid, path, cl, grp, lcn in specs:
+        assert backend._allocate_range(fid, lcn, cl)
+        fe = FileEntry(
+            file_id=fid,
+            path=path,
+            name=path.rsplit("\\", 1)[-1],
+            size_bytes=cl * bpc,
+            cluster_count=cl,
+            extents=[Extent(0, lcn, cl)],
+            group=grp,
+        )
+        backend._files.append(fe)
+        backend._file_by_id[fid] = fe
+
+    # Plug most of the back half so inner free space is bounded
+    backend.seed_unmapped_clusters(15_000, 240_000)
+
+    moved, errors = SmartThreePhaseOptimizer(backend).run(
+        clusters_per_row=128 * 16,
+        slice_clusters_override=256,
+    )
+    assert moved > 0
+    assert errors == []
+
+    by_id = {f.file_id: f for f in backend.files}
+    big_a_max = max(e.lcn + e.length for fid in (1, 2) for e in by_id[fid].extents)
+    big_b_min = min(e.lcn for e in by_id[3].extents)
+    # BigA must stay strictly before BigB on the outer platter (never overwritten or jumped behind)
+    assert big_a_max <= big_b_min
+
+
+def test_session_logger_writes_scan_and_layout_summary(tmp_path: Path) -> None:
+    from clustermap.session_log import SessionLogger
+
+    backend = SimulatedHddBackend()
+    vinfo = backend.scan()
+    log_file = tmp_path / "clustermap_test.log"
+    logger = SessionLogger(log_path=log_file)
+    logger.log_scan_summary(vinfo, backend.files, backend.problematic_files)
+    logger.log_layout_summary("POST_TEST", backend.files, vinfo.total_clusters)
+    logger.close()
+
+    text = log_file.read_text(encoding="utf-8")
+    assert "[SCAN]" in text
+    assert "[SCAN_TOP]" in text
+    assert "[POST_TEST]" in text
+    assert "LCN=[" in text

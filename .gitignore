@@ -11,5 +11,6 @@ build/
 .vscode/
 .idea/
 *.log
+logs/
 Thumbs.db
 .DS_Store

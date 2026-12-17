@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections import Counter
 from dataclasses import replace
 import os
 import threading
@@ -14,6 +15,7 @@ from PySide6.QtCore import QThread, Signal
 
 from clustermap import win32_api
 from clustermap.disk_backend import DiskBackend, SimulatedHddBackend
+from clustermap.session_log import get_session_logger
 from clustermap.models import (
     OPTIMAL_ZONE_ORDER,
     DefragMode,
@@ -475,10 +477,12 @@ def _evacuate_vcn_range_chunked(
     total_clusters: int,
     forbidden_range: tuple[int, int],
     prefer_lcn: int,
+    fallback_forbidden_range: tuple[int, int] | None = None,
 ) -> tuple[bool, list[ProblematicFile], bool]:
     """Evacuate [start_vcn, start_vcn + length) of file_entry outside forbidden_range.
 
-    Splits into largest available gaps when no single contiguous gap fits `length`.
+    Splits into largest available gaps when no single contiguous gap fits `length`, and
+    optionally falls back to `fallback_forbidden_range` before giving up.
     Returns (all_ok, errors, disconnected).
     """
     errs: list[ProblematicFile] = []
@@ -489,20 +493,28 @@ def _evacuate_vcn_range_chunked(
         move_len = remaining
         if gap < 0:
             gap, gap_len = free_idx.find_largest_gap(min_len=1, forbidden_range=forbidden_range)
-            if gap < 0 or gap_len <= 0:
-                errs.append(
-                    ProblematicFile(
-                        path=file_entry.path,
-                        size_bytes=file_entry.size_bytes,
-                        fragments=file_entry.fragment_count,
-                        win32_error=112,
-                        reason_code="TAHLIYE_ALAN_YOK",
-                        reason_detail="Dilim tahliyesi için hedef dışında yeterli boşluk kalmadı.",
-                        lcn_start=file_entry.start_lcn,
-                    )
+            if gap >= 0 and gap_len > 0:
+                move_len = min(remaining, gap_len)
+        if gap < 0 and fallback_forbidden_range is not None:
+            gap = free_idx.find_nearest_gap(remaining, prefer_lcn, forbidden_range=fallback_forbidden_range)
+            move_len = remaining
+            if gap < 0:
+                gap, gap_len = free_idx.find_largest_gap(min_len=1, forbidden_range=fallback_forbidden_range)
+                if gap >= 0 and gap_len > 0:
+                    move_len = min(remaining, gap_len)
+        if gap < 0 or move_len <= 0:
+            errs.append(
+                ProblematicFile(
+                    path=file_entry.path,
+                    size_bytes=file_entry.size_bytes,
+                    fragments=file_entry.fragment_count,
+                    win32_error=112,
+                    reason_code="TAHLIYE_ALAN_YOK",
+                    reason_detail="Dilim tahliyesi için hedef dışında yeterli boşluk kalmadı.",
+                    lcn_start=file_entry.start_lcn,
                 )
-                return (False, errs, False)
-            move_len = min(remaining, gap_len)
+            )
+            return (False, errs, False)
 
         old_exts_snap = [Extent(e.vcn, e.lcn, e.length) for e in file_entry.extents]
         old_segs = extract_vcn_slice_lcns(file_entry.extents, cur_vcn, move_len)
@@ -997,6 +1009,10 @@ class DefragExecutor:
                     )
                 )
 
+        get_session_logger().info(
+            "FAST_DEFRAG",
+            f"Done moved={moved_count:,}/{total_files:,} bytes_gb={bytes_moved / (1024**3):.2f} errors={len(errors)}",
+        )
         return (moved_count, errors)
 
 
@@ -1356,6 +1372,10 @@ class ZoneOptimizerExecutor:
                     )
                 )
 
+        get_session_logger().info(
+            "ZONE_OPT",
+            f"Done moved={moved_count:,}/{total_files:,} bytes_gb={bytes_moved / (1024**3):.2f} errors={len(errors)}",
+        )
         return (moved_count, errors)
 
     @staticmethod
@@ -1455,6 +1475,13 @@ class SlidingWindowPlacer:
         locked_intervals = _build_immovable_intervals(free_idx, self.backend.files, vinfo)
         extent_idx = ExtentIndex(self.backend.files)
 
+        slog = get_session_logger()
+        slog.info(
+            "SLIDING",
+            f"Start label={label!r} files={len(movable)} total_gb={total_bytes / (1024**3):.2f} "
+            f"target_lcn={set_start:,} locked_iv={len(locked_intervals)} free_gaps={len(free_idx.intervals)}",
+        )
+
         processed_slices = 0
         moved_slices = 0
         bytes_moved = 0
@@ -1519,7 +1546,9 @@ class SlidingWindowPlacer:
                                 locked_intervals, cursor, 1, want, total_clusters
                             )
                         if win_start < 0:
-                            gap_s, gap_l = free_idx.find_largest_gap(min_len=1)
+                            gap_s, gap_l = free_idx.find_largest_gap(
+                                min_len=1, forbidden_range=(set_start, cursor)
+                            )
                             if gap_s < 0 or gap_l <= 0:
                                 report.errors.append(
                                     ProblematicFile(
@@ -1544,7 +1573,7 @@ class SlidingWindowPlacer:
                                 first_placed_lcn = win_start
                             placed_set.add(f.file_id)
                             vcn += chunk_len
-                            cursor = win_end
+                            cursor = max(cursor, win_end)
                             processed_slices += 1
                             slice_done = True
                             break
@@ -1575,7 +1604,7 @@ class SlidingWindowPlacer:
                         if disconnected:
                             break
                         if self_blocked:
-                            cursor = win_end
+                            cursor = max(cursor, win_end)
                             continue
 
                         # 2) Evacuate overlapping occupants
@@ -1596,6 +1625,7 @@ class SlidingWindowPlacer:
                                     total_clusters,
                                     forbidden_range=(set_start, max(protected_end, win_end)),
                                     prefer_lcn=max(0, total_clusters - ov_len),
+                                    fallback_forbidden_range=(set_start, win_end),
                                 )
                                 if errs_o:
                                     report.errors.extend(errs_o)
@@ -1605,10 +1635,14 @@ class SlidingWindowPlacer:
                                 if ok_o:
                                     evac_set.add(occ.file_id)
                                 else:
-                                    occ_segs = extract_vcn_slice_lcns(occ.extents, ov_vcn, ov_len)
-                                    locked_intervals = _merge_intervals(
-                                        locked_intervals + [(l, l + ln) for l, ln in occ_segs]
-                                    )
+                                    is_space_only = bool(errs_o) and all(e.win32_error == 112 for e in errs_o)
+                                    if is_space_only:
+                                        cursor = max(cursor, win_end)
+                                    else:
+                                        occ_segs = extract_vcn_slice_lcns(occ.extents, ov_vcn, ov_len)
+                                        locked_intervals = _merge_intervals(
+                                            locked_intervals + [(l, l + ln) for l, ln in occ_segs]
+                                        )
                                     occ_blocked = True
                                     break
                             if occ_blocked or disconnected:
@@ -1622,9 +1656,9 @@ class SlidingWindowPlacer:
                             occ_iv = free_idx.first_occupied_in(win_start, win_end)
                             if occ_iv is not None:
                                 locked_intervals = _merge_intervals(locked_intervals + [occ_iv])
-                                cursor = occ_iv[1]
+                                cursor = max(cursor, occ_iv[1])
                             else:
-                                cursor = win_end
+                                cursor = max(cursor, win_end)
                             continue
 
                         # 3) Move f's VCN slice [vcn, vcn + chunk_len) into win_start
@@ -1645,7 +1679,7 @@ class SlidingWindowPlacer:
                             bytes_moved += chunk_len * bpc
                             processed_slices += 1
                             vcn += chunk_len
-                            cursor = win_end
+                            cursor = max(cursor, win_end)
                             slice_done = True
 
                             elapsed = max(0.05, time.perf_counter() - t0)
@@ -1681,7 +1715,7 @@ class SlidingWindowPlacer:
                             last_prob = prob
                             locked_intervals = _merge_intervals(locked_intervals + [(win_start, win_end)])
                             free_idx.mark_allocated(win_start, chunk_len)
-                            cursor = win_end
+                            cursor = max(cursor, win_end)
                             continue
                         if prob is not None:
                             report.errors.append(prob)
@@ -1712,6 +1746,11 @@ class SlidingWindowPlacer:
             is_preview=False,
         )
         report.elapsed_seconds = time.perf_counter() - t0
+        slog.info(
+            "SLIDING",
+            f"Done placed={len(report.placed_files)} evac={len(report.evacuated_files)} "
+            f"errors={len(report.errors)} elapsed={report.elapsed_seconds:.2f}s",
+        )
         return report
 
 
@@ -1829,7 +1868,20 @@ class SmartThreePhaseOptimizer:
         locked_intervals = _build_immovable_intervals(free_idx, self.backend.files, vinfo)
         extent_idx = ExtentIndex(self.backend.files)
 
+        slog = get_session_logger()
+        obs_clusters = sum(e - s for s, e in locked_intervals)
+        max_gap_cl = max((e - s for s, e in free_idx.intervals), default=0)
+        slog.info(
+            "3PHASE_PLAN",
+            f"Drive={vinfo.drive_letter} total_cl={total_clusters:,} slice_cl={slice_clusters:,} "
+            f"large_thresh={large_thresh_bytes // (1024*1024)}MB large_files={len(large_files):,} "
+            f"small_files={len(small_files):,} small_evac={len(small_to_evac):,} "
+            f"big_zone_end={big_zone_end:,} locked_iv={len(locked_intervals):,} (obs_cl={obs_clusters:,}) "
+            f"free_gaps={len(free_idx.intervals):,} max_gap_cl={max_gap_cl:,}",
+        )
+
         t_start = time.perf_counter()
+        last_log_ts = t_start
         processed_steps = 0
         moved_count = 0
         bytes_moved = 0
@@ -1900,6 +1952,8 @@ class SmartThreePhaseOptimizer:
 
         # --- PHASE 1: Evacuate small files from outer zone to inner free space ---
         phase1 = "Faz 1/3 · Küçükler Uzak Boşluğa Taşınıyor"
+        slog.info("3PHASE_P1", f"Start small_to_evac={len(small_to_evac):,}")
+        p1_moved = 0
         for f in small_to_evac:
             if check_pause_cancel(f.path, f.start_lcn, phase1):
                 break
@@ -1919,6 +1973,7 @@ class SmartThreePhaseOptimizer:
                         free_idx.mark_free(e.lcn, e.length)
                     free_idx.mark_allocated(gap, f.cluster_count)
                     moved_count += 1
+                    p1_moved += 1
                     bytes_moved += f.size_bytes
                     processed_steps += 1
                     emit_prog(f.path, src_lcn, gap, phase1, moved_f=f, old_exts=old_exts)
@@ -1931,11 +1986,14 @@ class SmartThreePhaseOptimizer:
             processed_steps += 1
             emit_prog(f.path, f.start_lcn, -1, phase1)
 
+        slog.info("3PHASE_P1", f"End moved={p1_moved:,}/{len(small_to_evac):,} errors={len(errors)} disc={disconnected}")
         if disconnected or (cancel_event and cancel_event.is_set()):
+            slog.log_layout_summary("POST_3PHASE_ABORT", self.backend.files, total_clusters)
             return (moved_count, errors)
 
         # --- PHASE 2: Pack large top-level folders/files contiguously at outer tracks via 64 MB slices ---
         phase2 = "Faz 2/3 · Büyük Üst Klasörler Dış Halkaya Yazılıyor"
+        slog.info("3PHASE_P2", f"Start large_files={len(large_files):,} free_gaps={len(free_idx.intervals):,}")
         cursor = 0
         prev_top_folder: str | None = None
         suffix_large = [0] * (len(large_files) + 1)
@@ -1947,15 +2005,21 @@ class SmartThreePhaseOptimizer:
                 break
 
             cur_top = file_top[f.file_id] or file_sub[f.file_id]
-            if (
-                prev_top_folder is not None
-                and cur_top != prev_top_folder
-                and clusters_per_row > 0
-                and cursor % clusters_per_row != 0
-            ):
-                next_row = ((cursor // clusters_per_row) + 1) * clusters_per_row
-                if next_row + suffix_large[idx] <= total_clusters:
-                    cursor = next_row
+            if cur_top != prev_top_folder:
+                if (
+                    prev_top_folder is not None
+                    and clusters_per_row > 0
+                    and cursor % clusters_per_row != 0
+                ):
+                    next_row = ((cursor // clusters_per_row) + 1) * clusters_per_row
+                    if next_row + suffix_large[idx] <= total_clusters:
+                        cursor = next_row
+                top_cl = top_folder_clusters.get(file_top[f.file_id], f.cluster_count)
+                slog.info(
+                    "3PHASE_P2_FOLDER",
+                    f"Folder={cur_top} weight_gb={(top_cl * bpc) / (1024**3):.2f} cursor={cursor:,} "
+                    f"zone={(cursor / max(1, total_clusters)) * 100:.1f}%",
+                )
             prev_top_folder = cur_top
 
             spans = get_allocated_vcn_spans(f.extents)
@@ -1987,8 +2051,14 @@ class SmartThreePhaseOptimizer:
                                 locked_intervals, cursor, 1, want, total_clusters
                             )
                         if win_start < 0:
-                            gap_s, gap_l = free_idx.find_largest_gap(min_len=1)
+                            gap_s, gap_l = free_idx.find_largest_gap(
+                                min_len=1, forbidden_range=(0, cursor)
+                            )
                             if gap_s < 0 or gap_l <= 0:
+                                slog.info(
+                                    "3PHASE_P2_NOSPACE",
+                                    f"Abort file={f.name} vcn={vcn} cursor={cursor:,} free_gaps={len(free_idx.intervals)}",
+                                )
                                 file_aborted = True
                                 break
                             win_start = gap_s
@@ -1998,7 +2068,7 @@ class SmartThreePhaseOptimizer:
                         cur_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
                         if len(cur_segs) == 1 and cur_segs[0] == (win_start, chunk_len):
                             vcn += chunk_len
-                            cursor = win_end
+                            cursor = max(cursor, win_end)
                             slice_done = True
                             break
 
@@ -2029,10 +2099,10 @@ class SmartThreePhaseOptimizer:
                         if disconnected:
                             break
                         if self_blocked:
-                            cursor = win_end
+                            cursor = max(cursor, win_end)
                             continue
 
-                        # Slice-level occupant evacuation
+                        # Slice-level occupant evacuation (inner zone first, then ahead of win_end)
                         occupants = extent_idx.find_overlapping(win_start, win_end, exclude_id=f.file_id)
                         occ_blocked = False
                         for occ in occupants:
@@ -2052,6 +2122,7 @@ class SmartThreePhaseOptimizer:
                                     total_clusters,
                                     forbidden_range=(0, max(big_zone_end, win_end)),
                                     prefer_lcn=max(0, total_clusters - ov_len),
+                                    fallback_forbidden_range=(0, win_end),
                                 )
                                 if errs_o:
                                     errors.extend(errs_o)
@@ -2068,9 +2139,13 @@ class SmartThreePhaseOptimizer:
                                         old_exts=prev_occ_exts,
                                     )
                                 else:
-                                    locked_intervals = _merge_intervals(
-                                        locked_intervals + [(l, l + ln) for l, ln in old_occ_segs]
-                                    )
+                                    is_space_only = bool(errs_o) and all(e.win32_error == 112 for e in errs_o)
+                                    if is_space_only:
+                                        cursor = max(cursor, win_end)
+                                    else:
+                                        locked_intervals = _merge_intervals(
+                                            locked_intervals + [(l, l + ln) for l, ln in old_occ_segs]
+                                        )
                                     occ_blocked = True
                                     break
                             if occ_blocked or disconnected:
@@ -2085,9 +2160,9 @@ class SmartThreePhaseOptimizer:
                             occ_iv = free_idx.first_occupied_in(win_start, win_end)
                             if occ_iv is not None:
                                 locked_intervals = _merge_intervals(locked_intervals + [occ_iv])
-                                cursor = occ_iv[1]
+                                cursor = max(cursor, occ_iv[1])
                             else:
-                                cursor = win_end
+                                cursor = max(cursor, win_end)
                             continue
 
                         # Place large slice at win_start
@@ -2104,8 +2179,15 @@ class SmartThreePhaseOptimizer:
                             moved_count += 1
                             bytes_moved += chunk_len * bpc
                             emit_prog(f.path, src_lcn, win_start, phase2, moved_f=f, old_exts=old_exts_snap)
+                            now_ts = time.perf_counter()
+                            if now_ts - last_log_ts >= 5.0:
+                                last_log_ts = now_ts
+                                slog.info(
+                                    "3PHASE_P2_TICK",
+                                    f"file={f.name} cursor={win_end:,} moved_gb={bytes_moved / (1024**3):.2f} errors={len(errors)}",
+                                )
                             vcn += chunk_len
-                            cursor = win_end
+                            cursor = max(cursor, win_end)
                             slice_done = True
                             break
 
@@ -2117,7 +2199,7 @@ class SmartThreePhaseOptimizer:
                             last_prob = prob
                             locked_intervals = _merge_intervals(locked_intervals + [(win_start, win_end)])
                             free_idx.mark_allocated(win_start, chunk_len)
-                            cursor = win_end
+                            cursor = max(cursor, win_end)
                             continue
                         if prob is not None:
                             errors.append(prob)
@@ -2133,11 +2215,14 @@ class SmartThreePhaseOptimizer:
             if disconnected or (cancel_event and cancel_event.is_set()):
                 break
 
+        slog.info("3PHASE_P2", f"End cursor={cursor:,} moved_total={moved_count:,} errors={len(errors)} disc={disconnected}")
         if disconnected or (cancel_event and cancel_event.is_set()):
+            slog.log_layout_summary("POST_3PHASE_ABORT", self.backend.files, total_clusters)
             return (moved_count, errors)
 
         # --- PHASE 3: Compact small top-level folders in TreeSize order in inner zone ---
         phase3 = "Faz 3/3 · Küçük Üst Klasörler Boyut Sırasıyla İç Bölgeye Diziliyor"
+        slog.info("3PHASE_P3", f"Start small_files={len(small_files):,} cursor={cursor:,}")
         suffix_small = [0] * (len(small_files) + 1)
         for i in range(len(small_files) - 1, -1, -1):
             suffix_small[i] = suffix_small[i + 1] + small_files[i].cluster_count
@@ -2328,6 +2413,13 @@ class SmartThreePhaseOptimizer:
                 if idx % 20 == 0 or idx == len(small_files) - 1:
                     emit_prog(f.path, f.start_lcn, -1, phase3)
 
+        err_summary = dict(Counter(e.reason_code for e in errors).most_common(8))
+        slog.info(
+            "3PHASE_DONE",
+            f"moved={moved_count:,} bytes_gb={bytes_moved / (1024**3):.2f} "
+            f"errors={len(errors):,} breakdown={err_summary} elapsed={time.perf_counter() - t_start:.2f}s",
+        )
+        slog.log_layout_summary("POST_3PHASE", self.backend.files, total_clusters)
         return (moved_count, errors)
 
 

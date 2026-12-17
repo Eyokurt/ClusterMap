@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from clustermap import win32_api
+from clustermap.session_log import get_session_logger
 from clustermap.defrag_engine import (
     DefragWorker,
     LiveWatcherWorker,
@@ -99,6 +100,7 @@ class MainWindow(QMainWindow):
         self._build_central_ui()
         self._populate_drives()
         self._update_admin_badge()
+        self._log(f"Teşhis günlük dosyası: {get_session_logger().log_path}")
 
     def _build_toolbar(self) -> None:
         tb = QToolBar("Ana Araç Çubuğu")
@@ -351,6 +353,7 @@ class MainWindow(QMainWindow):
     def _log(self, msg: str) -> None:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         self._bottom_tabs.append_log(f"[{ts}] {msg}")
+        get_session_logger().info("UI", msg)
 
     def _make_backend(self, summary: DriveSummary) -> DiskBackend:
         if summary.is_simulated:
@@ -446,6 +449,9 @@ class MainWindow(QMainWindow):
             f"Tarama tamamlandı: {len(self._backend.files)} dosya, {frag_count} parçalı, "
             f"{len(self._backend.problematic_files)} sorunlu."
         )
+        slog = get_session_logger()
+        slog.log_scan_summary(vinfo, self._backend.files, self._backend.problematic_files)
+        slog.log_layout_summary("POST_SCAN", self._backend.files, vinfo.total_clusters)
 
     def _refresh_full_projection(
         self, vinfo: VolumeInfo | None = None, bitmap_bytes: bytes | None = None
@@ -933,4 +939,5 @@ class MainWindow(QMainWindow):
             self._place_worker.wait(2000)
         if self._backend is not None:
             self._backend.close()
+        get_session_logger().close()
         super().closeEvent(event)
