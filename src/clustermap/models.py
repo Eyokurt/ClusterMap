@@ -311,3 +311,5 @@ class DefragProgress:
     speed_mb_s: float
     eta_seconds: float
     is_paused: bool = False
+    moved_file: FileEntry | None = None
+    old_extents: list[Extent] | None = None

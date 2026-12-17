@@ -423,6 +423,9 @@ class WindowsNtfsBackend(DiskBackend):
     def __init__(self, drive_letter: str) -> None:
         self._drive_letter = drive_letter.rstrip("\\")
         self._vol_handle: int | None = None
+        self._bitmap_handle: int | None = None
+        self._vol_lock = threading.Lock()
+        self._bitmap_lock = threading.Lock()
         self._volume_info: VolumeInfo | None = None
         self._files: list[FileEntry] = []
         self._problematic: list[ProblematicFile] = []
@@ -444,9 +447,18 @@ class WindowsNtfsBackend(DiskBackend):
             self._vol_handle = win32_api.open_volume(self._drive_letter)
         return self._vol_handle
 
+    def _ensure_bitmap_handle(self) -> int:
+        if self._bitmap_handle is None:
+            self._bitmap_handle = win32_api.open_volume(self._drive_letter)
+        return self._bitmap_handle
+
     def close(self) -> None:
-        win32_api.close_handle(self._vol_handle)
-        self._vol_handle = None
+        with self._vol_lock:
+            win32_api.close_handle(self._vol_handle)
+            self._vol_handle = None
+        with self._bitmap_lock:
+            win32_api.close_handle(self._bitmap_handle)
+            self._bitmap_handle = None
 
     def scan(
         self,
@@ -623,43 +635,45 @@ class WindowsNtfsBackend(DiskBackend):
         return vinfo
 
     def get_bitmap_bytes(self) -> bytes:
-        handle = self._ensure_handle()
-        hint = self._volume_info.total_clusters if self._volume_info else 1_000_000
-        _, _, raw = win32_api.get_volume_bitmap(handle, hint)
-        return raw
+        with self._bitmap_lock:
+            handle = self._ensure_bitmap_handle()
+            hint = self._volume_info.total_clusters if self._volume_info else 1_000_000
+            _, _, raw = win32_api.get_volume_bitmap(handle, hint)
+            return raw
 
     def move_file_to_lcn(
         self, file_entry: FileEntry, target_lcn: int
     ) -> tuple[bool, ProblematicFile | None]:
-        handle = self._ensure_handle()
-        cursor_lcn = target_lcn
-        for ext in file_entry.extents:
-            ok, err = win32_api.move_file_extents(
-                handle,
-                file_entry.path,
-                starting_vcn=ext.vcn,
-                target_lcn=cursor_lcn,
-                cluster_count=ext.length,
-            )
-            if not ok:
-                code_str, detail = win32_api.describe_win32_error(err)
-                prob = ProblematicFile(
-                    path=file_entry.path,
-                    size_bytes=file_entry.size_bytes,
-                    fragments=file_entry.fragment_count,
-                    win32_error=err,
-                    reason_code=code_str,
-                    reason_detail=detail,
-                    lcn_start=cursor_lcn,
+        with self._vol_lock:
+            handle = self._ensure_handle()
+            cursor_lcn = target_lcn
+            for ext in file_entry.extents:
+                ok, err = win32_api.move_file_extents(
+                    handle,
+                    file_entry.path,
+                    starting_vcn=ext.vcn,
+                    target_lcn=cursor_lcn,
+                    cluster_count=ext.length,
                 )
-                return (False, prob)
-            cursor_lcn += ext.length
+                if not ok:
+                    code_str, detail = win32_api.describe_win32_error(err)
+                    prob = ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=err,
+                        reason_code=code_str,
+                        reason_detail=detail,
+                        lcn_start=cursor_lcn,
+                    )
+                    return (False, prob)
+                cursor_lcn += ext.length
 
-        # Re-query NTFS to verify exact post-move extents
-        new_extents, q_err = win32_api.get_file_extents(file_entry.path)
-        if q_err is None and new_extents:
-            file_entry.extents = new_extents
-        return (True, None)
+            # Re-query NTFS to verify exact post-move extents
+            new_extents, q_err = win32_api.get_file_extents(file_entry.path)
+            if q_err is None and new_extents:
+                file_entry.extents = new_extents
+            return (True, None)
 
     def measure_read_speed(self, file_entry: FileEntry) -> float | None:
         return win32_api.measure_file_read_speed_mb_s(file_entry.path)

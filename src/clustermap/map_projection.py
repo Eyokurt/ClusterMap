@@ -7,7 +7,7 @@ import math
 
 import numpy as np
 
-from clustermap.models import FileEntry, FileGroup, GROUP_META
+from clustermap.models import Extent, FileEntry, FileGroup, GROUP_META
 
 _POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint16)
 
@@ -81,17 +81,33 @@ class DiskMapGrid:
         if not bitmap_bytes or self.total_clusters <= 0:
             return
         raw = np.frombuffer(bitmap_bytes, dtype=np.uint8)
-        if self.clusters_per_cell >= 16 and (self.clusters_per_cell % 8 == 0):
-            # Fast byte-level popcount without unpacking gigabytes on multi-TB drives
-            bytes_per_cell = self.clusters_per_cell // 8
-            needed_bytes = self.total_cells * bytes_per_cell
-            counts = _POPCOUNT_LUT[raw[:needed_bytes]]
-            if len(counts) < needed_bytes:
-                padded = np.zeros(needed_bytes, dtype=np.uint16)
-                padded[: len(counts)] = counts
-                counts = padded
-            cell_sums = counts.reshape((self.total_cells, bytes_per_cell)).sum(axis=1, dtype=np.float32)
-            self.cell_occupancy = np.clip(cell_sums / float(self.clusters_per_cell), 0.0, 1.0)
+        if self.clusters_per_cell >= 16:
+            # Fast byte-level popcount for ANY clusters_per_cell without unpacking gigabytes
+            byte_starts = (np.arange(self.total_cells, dtype=np.int64) * self.clusters_per_cell) // 8
+            byte_ends = ((np.arange(self.total_cells, dtype=np.int64) + 1) * self.clusters_per_cell + 7) // 8
+            raw_len = len(raw)
+            byte_starts = np.minimum(byte_starts, raw_len)
+            byte_ends = np.minimum(byte_ends, raw_len)
+
+            if self.clusters_per_cell % 8 == 0:
+                bytes_per_cell = self.clusters_per_cell // 8
+                needed_bytes = self.total_cells * bytes_per_cell
+                counts = _POPCOUNT_LUT[raw[:needed_bytes]]
+                if len(counts) < needed_bytes:
+                    padded = np.zeros(needed_bytes, dtype=np.uint16)
+                    padded[: len(counts)] = counts
+                    counts = padded
+                cell_sums = counts.reshape((self.total_cells, bytes_per_cell)).sum(axis=1, dtype=np.float32)
+                self.cell_occupancy = np.clip(cell_sums / float(self.clusters_per_cell), 0.0, 1.0)
+                return
+
+            counts = _POPCOUNT_LUT[raw]
+            prefix = np.empty(raw_len + 1, dtype=np.int64)
+            prefix[0] = 0
+            np.cumsum(counts, out=prefix[1:])
+            cell_bits = (prefix[byte_ends] - prefix[byte_starts]).astype(np.float32)
+            span_bits = np.maximum(1.0, ((byte_ends - byte_starts) * 8).astype(np.float32))
+            self.cell_occupancy = np.clip(cell_bits / span_bits, 0.0, 1.0)
             return
 
         bits = np.unpackbits(raw, bitorder="little")[: self.total_clusters]
@@ -134,6 +150,57 @@ class DiskMapGrid:
                         cell_priority[c] = prio
                         self.cell_group[c] = g_idx
                         self.cell_file_id[c] = f.file_id
+
+    def update_moved_file(self, file_entry: FileEntry, old_extents: list[Extent]) -> None:
+        """Incrementally update only the cells touched by a single moved file (< 0.1 ms)."""
+        group_list = list(FileGroup)
+        group_to_idx = {g: i for i, g in enumerate(group_list)}
+        touched: set[int] = set()
+
+        for ext in old_extents:
+            if ext.length <= 0 or ext.lcn < 0:
+                continue
+            c_start = self.lcn_to_cell(ext.lcn)
+            c_end = self.lcn_to_cell(ext.lcn + ext.length - 1)
+            for c in range(c_start, c_end + 1):
+                touched.add(c)
+                lst = self.cell_to_files.get(c)
+                if lst:
+                    new_lst = [item for item in lst if item.file_id != file_entry.file_id]
+                    if new_lst:
+                        self.cell_to_files[c] = new_lst
+                    else:
+                        self.cell_to_files.pop(c, None)
+
+        for ext in file_entry.extents:
+            if ext.length <= 0 or ext.lcn < 0:
+                continue
+            c_start = self.lcn_to_cell(ext.lcn)
+            c_end = self.lcn_to_cell(ext.lcn + ext.length - 1)
+            for c in range(c_start, c_end + 1):
+                touched.add(c)
+                lst = self.cell_to_files.setdefault(c, [])
+                if all(item.file_id != file_entry.file_id for item in lst):
+                    lst.append(file_entry)
+
+        for c in touched:
+            lst = self.cell_to_files.get(c)
+            if not lst:
+                self.cell_group[c] = 0
+                self.cell_file_id[c] = -1
+                self.cell_occupancy[c] = 0.0
+            else:
+                best_f = lst[0]
+                best_prio = -1
+                for item in lst:
+                    prio = GROUP_META[item.effective_map_group].priority
+                    if prio >= best_prio:
+                        best_prio = prio
+                        best_f = item
+                self.cell_group[c] = group_to_idx[best_f.effective_map_group]
+                self.cell_file_id[c] = best_f.file_id
+                if self.cell_occupancy[c] < 0.5:
+                    self.cell_occupancy[c] = 1.0
 
     def files_at_row_col(self, row: int, col: int) -> list[FileEntry]:
         cell = max(0, min(self.total_cells - 1, row * self.cols + col))

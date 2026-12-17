@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import subprocess
 import sys
+import time
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
@@ -77,6 +78,7 @@ class MainWindow(QMainWindow):
         self._last_placed_estimate: PlacementSpeedEstimate | None = None
         self._last_placed_files: list[FileEntry] = []
         self._problematic_all: list[ProblematicFile] = []
+        self._last_map_repaint_ts: float = 0.0
 
         self._scan_worker: ScanWorker | None = None
         self._place_worker: PlacementWorker | None = None
@@ -409,13 +411,15 @@ class MainWindow(QMainWindow):
             f"{len(self._backend.problematic_files)} sorunlu."
         )
 
-    def _refresh_full_projection(self, vinfo: VolumeInfo | None = None) -> None:
+    def _refresh_full_projection(
+        self, vinfo: VolumeInfo | None = None, bitmap_bytes: bytes | None = None
+    ) -> None:
         if self._backend is None or self._grid is None:
             return
         vi = vinfo or self._backend.volume_info
         if vi is None:
             return
-        bm = self._backend.get_bitmap_bytes()
+        bm = bitmap_bytes if bitmap_bytes is not None else self._backend.get_bitmap_bytes()
         self._grid.update_from_bitmap(bm)
         self._grid.project_files(self._backend.files)
         self._map_widget.set_grid_data(self._grid, vi, self._backend.files)
@@ -493,7 +497,9 @@ class MainWindow(QMainWindow):
         self._place_worker.failed.connect(self._on_worker_failed)
         self._place_worker.start()
 
-    def _on_place_finished(self, report: MoveOperationReport) -> None:
+    def _on_place_finished(
+        self, report: MoveOperationReport, bitmap_bytes: bytes | None = None
+    ) -> None:
         self._progress_bar.setVisible(False)
         self._scan_btn.setEnabled(True)
         self._defrag_btn.setEnabled(True)
@@ -503,7 +509,7 @@ class MainWindow(QMainWindow):
             for err in report.errors:
                 self._log(f"UYARI [{err.reason_code}]: {err.path} -> {err.reason_detail}")
 
-        self._refresh_full_projection()
+        self._refresh_full_projection(bitmap_bytes=bitmap_bytes)
 
         if report.placed_files:
             self._last_placed_files = list(report.placed_files)
@@ -564,14 +570,22 @@ class MainWindow(QMainWindow):
         self._telemetry_lbl.setText(
             f"{p.processed_files}/{p.total_files} · {p.speed_mb_s:.1f} MB/s · Kalan: {format_duration(p.eta_seconds)}"
         )
+        if p.moved_file is not None and p.old_extents and self._grid is not None:
+            self._grid.update_moved_file(p.moved_file, p.old_extents)
+
+        now = time.monotonic()
+        if now - self._last_map_repaint_ts >= 0.25 or p.processed_files == p.total_files:
+            self._last_map_repaint_ts = now
+            self._map_widget.rebuild_image()
+
         self._map_widget.set_active_transfer(
             p.source_lcn if p.source_lcn >= 0 else None,
             p.target_lcn if p.target_lcn >= 0 else None,
         )
-        if p.processed_files % 5 == 0:
-            self._refresh_full_projection()
 
-    def _on_defrag_finished(self, moved: int, errors: list[ProblematicFile]) -> None:
+    def _on_defrag_finished(
+        self, moved: int, errors: list[ProblematicFile], bitmap_bytes: bytes | None = None
+    ) -> None:
         self._map_widget.set_active_transfer(None, None)
         self._scan_btn.setEnabled(True)
         self._defrag_btn.setEnabled(True)
@@ -582,7 +596,7 @@ class MainWindow(QMainWindow):
 
         if errors:
             self._problematic_all.extend(errors)
-        self._refresh_full_projection()
+        self._refresh_full_projection(bitmap_bytes=bitmap_bytes)
         self._status_lbl.setText(
             f"Defragmantasyon bitti: {moved} dosya birleştirildi, {len(errors)} sorunlu dosya."
         )
@@ -620,15 +634,20 @@ class MainWindow(QMainWindow):
             self._status_lbl.setText("Canlı izleyici durduruldu.")
 
     def _on_watcher_bitmap_changed(
-        self, raw_bm: bytes, added: np.ndarray, freed: np.ndarray, mb_s: float
+        self,
+        raw_bm: bytes,
+        added: np.ndarray,
+        freed: np.ndarray,
+        total_added: int,
+        total_freed: int,
+        mb_s: float,
     ) -> None:
         if self._grid is None or self._backend is None:
             return
         self._grid.update_from_bitmap(raw_bm)
-        self._grid.project_files(self._backend.files)
         self._map_widget.push_watcher_pulse(added, freed)
         self._telemetry_lbl.setText(
-            f"Canlı Değişim: +{len(added):,} / -{len(freed):,} cluster ({mb_s:.1f} MB/s)"
+            f"Canlı Değişim: +{total_added:,} / -{total_freed:,} cluster ({mb_s:.1f} MB/s)"
         )
 
     def _on_watcher_fade_tick(self) -> None:

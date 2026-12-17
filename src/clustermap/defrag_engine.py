@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import replace
 import threading
 import time
@@ -34,76 +35,268 @@ def _unpack_bitmap_array(bitmap_bytes: bytes, total_clusters: int) -> np.ndarray
     return bits.copy()
 
 
-def find_free_runs(bitmap: np.ndarray, min_length: int) -> list[tuple[int, int]]:
-    """Return list of (start_lcn, length) for all contiguous free runs >= min_length."""
-    if min_length <= 0 or len(bitmap) < min_length:
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sort and merge overlapping or adjacent [start, end) intervals."""
+    if not intervals:
         return []
-    free_mask = bitmap == 0
-    padded = np.concatenate(([False], free_mask, [False]))
-    diffs = np.diff(padded.astype(np.int8))
-    starts = np.where(diffs == 1)[0]
-    ends = np.where(diffs == -1)[0]
-    runs: list[tuple[int, int]] = []
-    for s, e in zip(starts, ends):
-        length = int(e - s)
-        if length >= min_length:
-            runs.append((int(s), length))
-    return runs
-
-
-def find_nearest_free_gap(
-    bitmap: np.ndarray,
-    length: int,
-    preferred_lcn: int,
-    forbidden_range: tuple[int, int] | None = None,
-) -> int:
-    """Find contiguous free gap of `length` clusters closest to `preferred_lcn`."""
-    runs = find_free_runs(bitmap, length)
-    if not runs:
-        return -1
-
-    best_lcn = -1
-    best_dist = 10**18
-    for s, run_len in runs:
-        e = s + run_len
-        if forbidden_range is not None:
-            f_start, f_end = forbidden_range
-            # Check segments outside forbidden_range
-            candidates: list[int] = []
-            left_end = min(e, f_start)
-            if left_end - s >= length:
-                max_cand = left_end - length
-                cand = max(s, min(preferred_lcn, max_cand))
-                candidates.append(cand)
-            right_start = max(s, f_end)
-            if e - right_start >= length:
-                min_cand = right_start
-                max_cand = e - length
-                cand = max(min_cand, min(preferred_lcn, max_cand))
-                candidates.append(cand)
+    sorted_iv = sorted(intervals)
+    merged: list[tuple[int, int]] = [sorted_iv[0]]
+    for s, e in sorted_iv[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e:
+            merged[-1] = (prev_s, max(prev_e, e))
         else:
-            max_cand = e - length
-            candidates = [max(s, min(preferred_lcn, max_cand))]
-
-        for cand in candidates:
-            dist = abs(cand - preferred_lcn)
-            if dist < best_dist:
-                best_dist = dist
-                best_lcn = cand
-
-    return best_lcn
+            merged.append((s, e))
+    return merged
 
 
-def _build_locked_mask(files: list[FileEntry], total_clusters: int) -> np.ndarray:
-    """Mark all clusters belonging to locked or system files."""
-    locked = np.zeros(total_clusters, dtype=np.uint8)
+class FreeSpaceIndex:
+    """Compact sorted interval index of contiguous free cluster runs [start, end)."""
+
+    def __init__(self, intervals: list[list[int]], total_clusters: int) -> None:
+        self.intervals: list[list[int]] = intervals
+        self.total_clusters = total_clusters
+        self._starts: list[int] = [iv[0] for iv in intervals]
+
+    @classmethod
+    def from_bitmap_bytes(cls, bitmap_bytes: bytes, total_clusters: int) -> FreeSpaceIndex:
+        """Build FreeSpaceIndex in bounded 4 MB chunks without full-disk bit unpacking."""
+        if total_clusters <= 0 or not bitmap_bytes:
+            return cls([], total_clusters)
+
+        raw = np.frombuffer(bitmap_bytes, dtype=np.uint8)
+        chunk_bytes = 4 * 1024 * 1024  # 4 MB packed = 32M clusters per chunk
+        intervals: list[list[int]] = []
+        cluster_offset = 0
+
+        for pos in range(0, len(raw), chunk_bytes):
+            if cluster_offset >= total_clusters:
+                break
+            chunk = raw[pos : pos + chunk_bytes]
+            bits = np.unpackbits(chunk, bitorder="little")
+            remaining = total_clusters - cluster_offset
+            if len(bits) > remaining:
+                bits = bits[:remaining]
+
+            free_mask = bits == 0
+            padded = np.concatenate(([False], free_mask, [False]))
+            diffs = np.diff(padded.astype(np.int8))
+            starts = np.where(diffs == 1)[0]
+            ends = np.where(diffs == -1)[0]
+
+            for s_idx, e_idx in zip(starts, ends):
+                s = cluster_offset + int(s_idx)
+                e = cluster_offset + int(e_idx)
+                if intervals and intervals[-1][1] == s:
+                    intervals[-1][1] = e
+                else:
+                    intervals.append([s, e])
+
+            cluster_offset += len(bits)
+
+        return cls(intervals, total_clusters)
+
+    def find_nearest_gap(
+        self,
+        length: int,
+        preferred_lcn: int,
+        forbidden_range: tuple[int, int] | None = None,
+    ) -> int:
+        """Find contiguous free gap of `length` clusters closest to `preferred_lcn`."""
+        if length <= 0 or not self.intervals:
+            return -1
+
+        best_lcn = -1
+        best_dist = 10**18
+        for s, e in self.intervals:
+            if (e - s) < length:
+                continue
+
+            if forbidden_range is not None:
+                f_start, f_end = forbidden_range
+                candidates: list[int] = []
+                left_end = min(e, f_start)
+                if left_end - s >= length:
+                    max_cand = left_end - length
+                    candidates.append(max(s, min(preferred_lcn, max_cand)))
+                right_start = max(s, f_end)
+                if e - right_start >= length:
+                    min_cand = right_start
+                    max_cand = e - length
+                    candidates.append(max(min_cand, min(preferred_lcn, max_cand)))
+            else:
+                max_cand = e - length
+                candidates = [max(s, min(preferred_lcn, max_cand))]
+
+            for cand in candidates:
+                dist = abs(cand - preferred_lcn)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_lcn = cand
+                    if dist == 0:
+                        return cand
+
+        return best_lcn
+
+    def mark_allocated(self, start: int, length: int) -> None:
+        """Remove [start, start + length) from free intervals."""
+        if length <= 0 or not self.intervals:
+            return
+        end = start + length
+        idx = max(0, bisect_left(self._starts, start) - 1)
+        while idx < len(self.intervals):
+            iv_s, iv_e = self.intervals[idx]
+            if iv_s >= end:
+                break
+            if iv_e <= start:
+                idx += 1
+                continue
+            # Overlaps [start, end)
+            if iv_s < start and iv_e > end:
+                # Split into two intervals
+                self.intervals[idx][1] = start
+                self.intervals.insert(idx + 1, [end, iv_e])
+                self._starts.insert(idx + 1, end)
+                break
+            elif iv_s < start:
+                self.intervals[idx][1] = start
+                idx += 1
+            elif iv_e > end:
+                self.intervals[idx][0] = end
+                self._starts[idx] = end
+                break
+            else:
+                self.intervals.pop(idx)
+                self._starts.pop(idx)
+
+    def mark_free(self, start: int, length: int) -> None:
+        """Insert and coalesce [start, start + length) into free intervals."""
+        if length <= 0:
+            return
+        end = start + length
+        idx = bisect_left(self._starts, start)
+
+        # Merge with previous if overlapping/adjacent
+        if idx > 0 and self.intervals[idx - 1][1] >= start:
+            idx -= 1
+            self.intervals[idx][1] = max(self.intervals[idx][1], end)
+        else:
+            self.intervals.insert(idx, [start, end])
+            self._starts.insert(idx, start)
+
+        # Coalesce with subsequent intervals
+        while idx + 1 < len(self.intervals) and self.intervals[idx][1] >= self.intervals[idx + 1][0]:
+            self.intervals[idx][1] = max(self.intervals[idx][1], self.intervals[idx + 1][1])
+            self.intervals.pop(idx + 1)
+            self._starts.pop(idx + 1)
+
+
+def diff_bitmap_bytes(
+    prev_bytes: bytes,
+    curr_bytes: bytes,
+    total_clusters: int,
+    max_samples: int = 4096,
+) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Compare two packed NTFS volume bitmaps using XOR without full-disk unpacking.
+
+    Returns (added_sample_lcns, freed_sample_lcns, total_added_count, total_freed_count).
+    """
+    n_bytes = min(len(prev_bytes), len(curr_bytes), (total_clusters + 7) // 8)
+    if n_bytes == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return (empty, empty, 0, 0)
+
+    p = np.frombuffer(prev_bytes, dtype=np.uint8, count=n_bytes)
+    c = np.frombuffer(curr_bytes, dtype=np.uint8, count=n_bytes)
+    xor = p ^ c
+    changed_byte_idx = np.nonzero(xor)[0]
+    if len(changed_byte_idx) == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return (empty, empty, 0, 0)
+
+    # Unpack ONLY the changed bytes!
+    p_changed = p[changed_byte_idx]
+    c_changed = c[changed_byte_idx]
+    added_bytes = (~p_changed) & c_changed
+    freed_bytes = p_changed & (~c_changed)
+
+    added_bits = np.unpackbits(added_bytes, bitorder="little")
+    freed_bits = np.unpackbits(freed_bytes, bitorder="little")
+
+    base_lcns = (changed_byte_idx.astype(np.int64) * 8)[:, None] + np.arange(8, dtype=np.int64)[None, :]
+    flat_lcns = base_lcns.ravel()
+    valid = flat_lcns < total_clusters
+
+    added_lcns = flat_lcns[(added_bits == 1) & valid]
+    freed_lcns = flat_lcns[(freed_bits == 1) & valid]
+
+    total_added = int(len(added_lcns))
+    total_freed = int(len(freed_lcns))
+    if total_added > max_samples:
+        step = max(1, total_added // max_samples)
+        added_lcns = added_lcns[::step][:max_samples]
+    if total_freed > max_samples:
+        step = max(1, total_freed // max_samples)
+        freed_lcns = freed_lcns[::step][:max_samples]
+
+    return (added_lcns, freed_lcns, total_added, total_freed)
+
+
+def _build_locked_intervals(files: list[FileEntry]) -> list[tuple[int, int]]:
+    """Build sorted, merged [start, end) intervals for all locked or system extents."""
+    raw: list[tuple[int, int]] = []
     for f in files:
         if f.is_locked or f.is_system:
             for ext in f.extents:
                 if ext.lcn >= 0 and ext.length > 0:
-                    end = min(total_clusters, ext.lcn + ext.length)
-                    locked[ext.lcn : end] = 1
-    return locked
+                    raw.append((ext.lcn, ext.lcn + ext.length))
+    return _merge_intervals(raw)
+
+
+def _find_unblocked_window(
+    locked_intervals: list[tuple[int, int]],
+    preferred_lcn: int,
+    length: int,
+    total_clusters: int,
+) -> int:
+    """Find closest [cand, cand + length) window that does not overlap any locked interval."""
+    if length <= 0 or length > total_clusters:
+        return -1
+
+    # Check if preferred_lcn itself is unblocked
+    pref_end = preferred_lcn + length
+    blocked = False
+    for ls, le in locked_intervals:
+        if ls >= pref_end:
+            break
+        if le > preferred_lcn:
+            blocked = True
+            break
+    if not blocked:
+        return preferred_lcn
+
+    # Complement of locked_intervals inside [0, total_clusters)
+    best_lcn = -1
+    best_dist = 10**18
+    cursor = 0
+    for ls, le in locked_intervals:
+        if ls - cursor >= length:
+            max_cand = ls - length
+            cand = max(cursor, min(preferred_lcn, max_cand))
+            dist = abs(cand - preferred_lcn)
+            if dist < best_dist:
+                best_dist = dist
+                best_lcn = cand
+        cursor = max(cursor, le)
+
+    if total_clusters - cursor >= length:
+        max_cand = total_clusters - length
+        cand = max(cursor, min(preferred_lcn, max_cand))
+        dist = abs(cand - preferred_lcn)
+        if dist < best_dist:
+            best_lcn = cand
+
+    return best_lcn
 
 
 def _snapshot_files(files: list[FileEntry]) -> list[FileEntry]:
@@ -161,12 +354,11 @@ class PlacementPlanner:
         needed = sum(f.cluster_count for f in movable)
         clamped_target = max(0, min(target_lcn, max(0, total_clusters - needed)))
 
-        bitmap = _unpack_bitmap_array(self.backend.get_bitmap_bytes(), total_clusters)
-        locked_mask = _build_locked_mask(self.backend.files, total_clusters)
+        free_idx = FreeSpaceIndex.from_bitmap_bytes(self.backend.get_bitmap_bytes(), total_clusters)
+        locked_intervals = _build_locked_intervals(self.backend.files)
 
         if mode == MoveMode.NEAREST_FREE_GAP:
-            # Treat clusters of files being moved as freeable? Only search existing free runs
-            actual_lcn = find_nearest_free_gap(bitmap, needed, clamped_target)
+            actual_lcn = free_idx.find_nearest_gap(needed, clamped_target)
             if actual_lcn < 0:
                 report.errors.append(
                     ProblematicFile(
@@ -182,8 +374,7 @@ class PlacementPlanner:
                 report.elapsed_seconds = time.perf_counter() - t0
                 return report
         else:
-            # EVACUATE_AND_PLACE: find closest window without locked/system obstacles
-            actual_lcn = self._find_unblocked_window(locked_mask, clamped_target, needed, total_clusters)
+            actual_lcn = _find_unblocked_window(locked_intervals, clamped_target, needed, total_clusters)
             if actual_lcn < 0:
                 report.errors.append(
                     ProblematicFile(
@@ -219,7 +410,6 @@ class PlacementPlanner:
             window_end = actual_lcn + needed
             moving_ids = {f.file_id for f in movable}
 
-            # Find all movable occupants overlapping [window_start, window_end)
             occupants: list[FileEntry] = []
             for f in self.backend.files:
                 if f.file_id in moving_ids:
@@ -229,21 +419,17 @@ class PlacementPlanner:
                         occupants.append(f)
                         break
 
-            # Reserve window visually in working bitmap so occupants don't get placed inside it
             evac_hint = min(total_clusters - 1, max(window_end, int(total_clusters * 0.55)))
             for occ in occupants:
                 if progress_cb:
                     progress_cb(f"Tahliye ediliyor: {occ.name}")
-                gap = find_nearest_free_gap(
-                    bitmap,
+                gap = free_idx.find_nearest_gap(
                     occ.cluster_count,
                     evac_hint,
                     forbidden_range=(window_start, window_end),
                 )
                 if gap < 0:
-                    # Try anywhere outside forbidden_range
-                    gap = find_nearest_free_gap(
-                        bitmap,
+                    gap = free_idx.find_nearest_gap(
                         occ.cluster_count,
                         0,
                         forbidden_range=(window_start, window_end),
@@ -266,30 +452,27 @@ class PlacementPlanner:
                 ok, prob = self.backend.move_file_to_lcn(occ, gap)
                 if ok:
                     for e in old_exts:
-                        bitmap[e.lcn : e.lcn + e.length] = 0
-                    bitmap[gap : gap + occ.cluster_count] = 1
+                        free_idx.mark_free(e.lcn, e.length)
+                    free_idx.mark_allocated(gap, occ.cluster_count)
                     report.evacuated_files.append(occ)
                 elif prob is not None:
                     report.errors.append(prob)
 
-        # Now place each movable file sequentially starting at actual_lcn
         cursor = actual_lcn
         for f in movable:
             if progress_cb:
                 progress_cb(f"Yerleştiriliyor: {f.name}")
-            # If file is already at exact contiguous position, skip move
             if len(f.extents) == 1 and f.extents[0].lcn == cursor:
                 report.placed_files.append(f)
                 cursor += f.cluster_count
                 continue
 
-            # Clear file's own current bits before checking/moving in case target overlaps self
             old_exts = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
             ok, prob = self.backend.move_file_to_lcn(f, cursor)
             if ok:
                 for e in old_exts:
-                    bitmap[e.lcn : e.lcn + e.length] = 0
-                bitmap[cursor : cursor + f.cluster_count] = 1
+                    free_idx.mark_free(e.lcn, e.length)
+                free_idx.mark_allocated(cursor, f.cluster_count)
                 report.placed_files.append(f)
             elif prob is not None:
                 report.errors.append(prob)
@@ -311,17 +494,6 @@ class PlacementPlanner:
         )
         report.elapsed_seconds = time.perf_counter() - t0
         return report
-
-    @staticmethod
-    def _find_unblocked_window(
-        locked_mask: np.ndarray, preferred_lcn: int, length: int, total_clusters: int
-    ) -> int:
-        if length <= 0 or length > total_clusters:
-            return -1
-        if not np.any(locked_mask[preferred_lcn : preferred_lcn + length]):
-            return preferred_lcn
-        # Search free runs in (locked_mask == 0)
-        return find_nearest_free_gap(locked_mask, length, preferred_lcn)
 
 
 class DefragExecutor:
@@ -345,7 +517,6 @@ class DefragExecutor:
         frag_files = [
             f for f in candidates if f.is_fragmented and not f.is_locked and not f.is_system and f.cluster_count > 0
         ]
-        # Defragment smaller files first for quick wins and opening larger gaps
         frag_files.sort(key=lambda f: f.cluster_count)
 
         total_files = len(frag_files)
@@ -354,15 +525,13 @@ class DefragExecutor:
         moved_count = 0
         errors: list[ProblematicFile] = []
 
-        bitmap = _unpack_bitmap_array(self.backend.get_bitmap_bytes(), vinfo.total_clusters)
+        free_idx = FreeSpaceIndex.from_bitmap_bytes(self.backend.get_bitmap_bytes(), vinfo.total_clusters)
         t_start = time.perf_counter()
 
         for idx, f in enumerate(frag_files):
             if cancel_event and cancel_event.is_set():
                 break
-            while pause_event and pause_event.is_set():
-                if cancel_event and cancel_event.is_set():
-                    break
+            if pause_event and pause_event.is_set():
                 if progress_cb:
                     progress_cb(
                         DefragProgress(
@@ -380,14 +549,16 @@ class DefragExecutor:
                             is_paused=True,
                         )
                     )
-                time.sleep(0.15)
+                while pause_event.is_set():
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    time.sleep(0.15)
 
             if cancel_event and cancel_event.is_set():
                 break
 
             src_lcn = f.start_lcn
-            # Prefer outer zone for executables/docs, mid zone for others
-            gap = find_nearest_free_gap(bitmap, f.cluster_count, 0)
+            gap = free_idx.find_nearest_gap(f.cluster_count, 0)
             if gap < 0:
                 prob = ProblematicFile(
                     path=f.path,
@@ -405,8 +576,8 @@ class DefragExecutor:
             ok, prob = self.backend.move_file_to_lcn(f, gap)
             if ok:
                 for e in old_exts:
-                    bitmap[e.lcn : e.lcn + e.length] = 0
-                bitmap[gap : gap + f.cluster_count] = 1
+                    free_idx.mark_free(e.lcn, e.length)
+                free_idx.mark_allocated(gap, f.cluster_count)
                 moved_count += 1
                 bytes_moved += f.size_bytes
             elif prob is not None:
@@ -432,6 +603,8 @@ class DefragExecutor:
                         speed_mb_s=speed_mb_s,
                         eta_seconds=eta_s,
                         is_paused=False,
+                        moved_file=f if ok else None,
+                        old_extents=old_exts if ok else None,
                     )
                 )
 
@@ -465,7 +638,7 @@ class PlacementWorker(QThread):
     """Background worker for drag-and-drop placement with smart evacuation."""
 
     status_text = Signal(str)
-    finished_place = Signal(object)
+    finished_place = Signal(object, object)  # (MoveOperationReport, bytes | None)
     failed = Signal(str)
 
     def __init__(
@@ -501,7 +674,8 @@ class PlacementWorker(QThread):
                 mode=self.mode,
                 progress_cb=lambda txt: self.status_text.emit(txt),
             )
-            self.finished_place.emit(report)
+            bm = self.backend.get_bitmap_bytes()
+            self.finished_place.emit(report, bm)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -510,7 +684,7 @@ class DefragWorker(QThread):
     """Background worker for transparent defragmentation."""
 
     progress = Signal(object)
-    finished_defrag = Signal(int, object)
+    finished_defrag = Signal(int, object, object)  # (moved, errors, bytes | None)
     failed = Signal(str)
 
     def __init__(self, backend: DiskBackend, target_files: list[FileEntry] | None = None) -> None:
@@ -539,7 +713,8 @@ class DefragWorker(QThread):
                 pause_event=self.pause_event,
                 cancel_event=self.cancel_event,
             )
-            self.finished_defrag.emit(moved, errs)
+            bm = self.backend.get_bitmap_bytes()
+            self.finished_defrag.emit(moved, errs, bm)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -547,7 +722,8 @@ class DefragWorker(QThread):
 class LiveWatcherWorker(QThread):
     """Polls volume bitmap periodically to visualize external (e.g., Windows Defrag) cluster changes."""
 
-    bitmap_changed = Signal(bytes, object, object, float)  # (raw_bitmap, added_lcns, freed_lcns, mb_per_sec)
+    # (raw_bitmap, added_sample_lcns, freed_sample_lcns, total_added, total_freed, mb_per_sec)
+    bitmap_changed = Signal(bytes, object, object, int, int, float)
     status_error = Signal(str)
 
     def __init__(self, backend: DiskBackend, poll_interval_s: float = 1.2) -> None:
@@ -564,7 +740,7 @@ class LiveWatcherWorker(QThread):
         if vinfo is None:
             return
         try:
-            prev_bits = _unpack_bitmap_array(self.backend.get_bitmap_bytes(), vinfo.total_clusters)
+            prev_raw = self.backend.get_bitmap_bytes()
         except Exception as exc:
             self.status_error.emit(str(exc))
             return
@@ -574,14 +750,14 @@ class LiveWatcherWorker(QThread):
                 if isinstance(self.backend, SimulatedHddBackend):
                     self.backend.simulate_background_defrag_tick()
                 raw = self.backend.get_bitmap_bytes()
-                curr_bits = _unpack_bitmap_array(raw, vinfo.total_clusters)
-                added_idx = np.where((prev_bits == 0) & (curr_bits == 1))[0]
-                freed_idx = np.where((prev_bits == 1) & (curr_bits == 0))[0]
-                changed_clusters = len(added_idx) + len(freed_idx)
+                added_lcns, freed_lcns, total_added, total_freed = diff_bitmap_bytes(
+                    prev_raw, raw, vinfo.total_clusters
+                )
+                changed_clusters = total_added + total_freed
                 mb_s = (changed_clusters * vinfo.bytes_per_cluster / (1024 * 1024)) / self.poll_interval_s
                 if changed_clusters > 0:
-                    self.bitmap_changed.emit(raw, added_idx, freed_idx, mb_s)
-                prev_bits = curr_bits
+                    self.bitmap_changed.emit(raw, added_lcns, freed_lcns, total_added, total_freed, mb_s)
+                prev_raw = raw
             except Exception as exc:
                 self.status_error.emit(str(exc))
                 break
