@@ -84,3 +84,42 @@ def test_combo_enum_selection_resolves_all_defrag_and_move_modes() -> None:
 
     win.close()
     app.processEvents()
+
+
+def test_transfer_animation_renders_arcs_trails_and_stops_when_idle(tmp_path: Path) -> None:
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win.resize(1280, 800)
+    win.show()
+
+    backend = SimulatedHddBackend()
+    vinfo = backend.scan()
+    win._backend = backend
+    win._on_scan_finished(vinfo)
+
+    mw = win._map_widget
+    # Trigger two transfers so a fading trail is created alongside the active arc
+    mw.set_active_transfer(180_000, 12_000, label="old_chunk.bin", cluster_count=1024, speed_mb_s=112.4)
+    mw.set_active_transfer(210_000, 15_000, label="elamigos-1.bin", cluster_count=2048, speed_mb_s=148.7)
+    assert mw._anim_timer.isActive()
+    assert len(mw._transfer_trails) == 1
+
+    for _ in range(5):
+        mw._on_anim_tick()
+    assert mw._transfer_phase > 0.0
+
+    # Render full widget with Bezier arc, comet packets, reticles, trails, and HUD pill
+    pix = win.grab()
+    out_file = tmp_path / "transfer_anim.png"
+    assert pix.save(str(out_file))
+    assert out_file.exists() and out_file.stat().st_size > 10_000
+
+    # Clear active transfer, expire trails, and verify timer stops cleanly (zero idle overhead)
+    mw.set_active_transfer(None, None)
+    mw._transfer_trails = [(s, d, 0.0) for s, d, _ in mw._transfer_trails]
+    mw._on_anim_tick()
+    assert mw._transfer_trails == []
+    assert not mw._anim_timer.isActive()
+
+    win.close()
+    app.processEvents()

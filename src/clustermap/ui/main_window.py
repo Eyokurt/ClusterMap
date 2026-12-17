@@ -657,6 +657,9 @@ class MainWindow(QMainWindow):
         self._map_widget.set_active_transfer(
             p.source_lcn if p.source_lcn >= 0 else None,
             p.target_lcn if p.target_lcn >= 0 else None,
+            label=os.path.basename(p.current_file) if p.current_file else "",
+            cluster_count=p.moved_file.cluster_count if p.moved_file is not None else 0,
+            speed_mb_s=p.speed_mb_s,
         )
 
     def _on_defrag_finished(
@@ -921,6 +924,8 @@ class MainWindow(QMainWindow):
         self._defrag_mode_combo.setEnabled(True)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._map_widget.set_active_transfer(None, None)
+        self._map_widget._anim_timer.stop()
         self.stop_active_jobs()
         if self._place_worker and self._place_worker.isRunning():
             self._place_worker.wait(2000)

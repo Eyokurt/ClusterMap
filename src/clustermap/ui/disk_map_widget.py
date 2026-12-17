@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 
 import numpy as np
-from PySide6.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QBrush,
     QColor,
     QDrag,
     QImage,
     QLinearGradient,
     QPainter,
+    QPainterPath,
     QPen,
+    QPolygonF,
 )
 from PySide6.QtWidgets import QToolTip, QWidget
 
@@ -64,9 +68,17 @@ class DiskMapWidget(QWidget):
         self._drag_start_pos = QPoint()
         self._drag_candidate_file: FileEntry | None = None
 
-        # Active transfer overlay
+        # Active transfer overlay & animation state
         self._active_src_lcn: int | None = None
         self._active_dst_lcn: int | None = None
+        self._active_label: str = ""
+        self._active_clusters: int = 0
+        self._active_speed_mb_s: float = 0.0
+        self._transfer_phase: float = 0.0
+        self._transfer_trails: list[tuple[int, int, float]] = []
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(33)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
 
         # Live watcher pulse cells: cell_idx -> expire_timestamp
         self._watcher_added: dict[int, float] = {}
@@ -103,9 +115,46 @@ class DiskMapWidget(QWidget):
         self._selected_files = list(files)
         self.update()
 
-    def set_active_transfer(self, src_lcn: int | None, dst_lcn: int | None) -> None:
+    def set_active_transfer(
+        self,
+        src_lcn: int | None,
+        dst_lcn: int | None,
+        label: str = "",
+        cluster_count: int = 0,
+        speed_mb_s: float = 0.0,
+    ) -> None:
+        now = time.monotonic()
+        if (
+            self._active_src_lcn is not None
+            and self._active_dst_lcn is not None
+            and (self._active_src_lcn != src_lcn or self._active_dst_lcn != dst_lcn)
+        ):
+            self._transfer_trails.append((self._active_src_lcn, self._active_dst_lcn, now + 1.4))
+            if len(self._transfer_trails) > 6:
+                self._transfer_trails = self._transfer_trails[-6:]
+
         self._active_src_lcn = src_lcn
         self._active_dst_lcn = dst_lcn
+        self._active_label = label
+        self._active_clusters = max(0, cluster_count)
+        self._active_speed_mb_s = max(0.0, speed_mb_s)
+
+        has_active = src_lcn is not None and dst_lcn is not None
+        if has_active or self._transfer_trails:
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        elif self._anim_timer.isActive():
+            self._anim_timer.stop()
+        self.update()
+
+    def _on_anim_tick(self) -> None:
+        now = time.monotonic()
+        if self._transfer_trails:
+            self._transfer_trails = [t for t in self._transfer_trails if t[2] > now]
+        self._transfer_phase = (self._transfer_phase + 0.045) % 1.0
+        has_active = self._active_src_lcn is not None and self._active_dst_lcn is not None
+        if not has_active and not self._transfer_trails:
+            self._anim_timer.stop()
         self.update()
 
     def push_watcher_pulse(self, added_lcns: np.ndarray, freed_lcns: np.ndarray) -> None:
@@ -241,9 +290,9 @@ class DiskMapWidget(QWidget):
         if self._selected_files:
             self._draw_selection_overlay(painter, ir)
 
-        # Active defrag / move transfer arrow
-        if self._active_src_lcn is not None and self._active_dst_lcn is not None:
-            self._draw_transfer_overlay(painter, ir, self._active_src_lcn, self._active_dst_lcn)
+        # Active defrag / move transfer arc & trails
+        if (self._active_src_lcn is not None and self._active_dst_lcn is not None) or self._transfer_trails:
+            self._draw_transfer_overlay(painter, cr, ir)
 
         # Drag-and-drop Ghost Span Preview + HUD pill
         if self._ghost_payload is not None and self._ghost_clusters > 0:
@@ -319,19 +368,204 @@ class DiskMapWidget(QWidget):
                 for i in range(len(centers) - 1):
                     painter.drawLine(centers[i], centers[i + 1])
 
-    def _draw_transfer_overlay(self, painter: QPainter, ir: QRectF, src_lcn: int, dst_lcn: int) -> None:
-        assert self._grid is not None
-        sr, sc = self._grid.lcn_to_row_col(src_lcn)
-        dr, dc = self._grid.lcn_to_row_col(dst_lcn)
-        s_rect = self._cell_rect(sr, sc, ir).adjusted(-2, -2, 2, 2)
-        d_rect = self._cell_rect(dr, dc, ir).adjusted(-2, -2, 2, 2)
+    @staticmethod
+    def _bezier_arc_points(p0: QPointF, p2: QPointF, cr: QRectF) -> tuple[QPointF, QPainterPath]:
+        """Compute quadratic Bezier control point & path curving gently inward inside `cr`."""
+        dx = p2.x() - p0.x()
+        dy = p2.y() - p0.y()
+        dist = math.hypot(dx, dy)
+        mid = QPointF((p0.x() + p2.x()) * 0.5, (p0.y() + p2.y()) * 0.5)
+        if dist < 1e-3:
+            p1 = QPointF(mid.x(), max(cr.top() + 8.0, mid.y() - 22.0))
+        else:
+            nx = -dy / dist
+            ny = dx / dist
+            # Choose normal direction pointing toward canvas center so arc stays inside viewport
+            c_center = cr.center()
+            if (c_center.x() - mid.x()) * nx + (c_center.y() - mid.y()) * ny < 0:
+                nx, ny = -nx, -ny
+            bend = max(18.0, min(95.0, dist * 0.22))
+            p1 = QPointF(
+                max(cr.left() + 8.0, min(cr.right() - 8.0, mid.x() + nx * bend)),
+                max(cr.top() + 8.0, min(cr.bottom() - 8.0, mid.y() + ny * bend)),
+            )
+        path = QPainterPath(p0)
+        path.quadTo(p1, p2)
+        return (p1, path)
 
-        painter.setPen(QPen(QColor("#f97316"), 2))
-        painter.drawRect(s_rect)
-        painter.setPen(QPen(QColor(SUCCESS), 2))
-        painter.drawRect(d_rect)
-        painter.setPen(QPen(QColor("#e6edf5"), 1.5, Qt.PenStyle.DotLine))
-        painter.drawLine(s_rect.center(), d_rect.center())
+    @staticmethod
+    def _quad_bezier_eval(p0: QPointF, p1: QPointF, p2: QPointF, t: float) -> tuple[QPointF, QPointF]:
+        """Evaluate quadratic Bezier point and tangent vector at parameter t in [0, 1]."""
+        u = 1.0 - t
+        px = (u * u) * p0.x() + (2.0 * u * t) * p1.x() + (t * t) * p2.x()
+        py = (u * u) * p0.y() + (2.0 * u * t) * p1.y() + (t * t) * p2.y()
+        tx = 2.0 * u * (p1.x() - p0.x()) + 2.0 * t * (p2.x() - p1.x())
+        ty = 2.0 * u * (p1.y() - p0.y()) + 2.0 * t * (p2.y() - p1.y())
+        return (QPointF(px, py), QPointF(tx, ty))
+
+    @staticmethod
+    def _draw_corner_brackets(
+        painter: QPainter, rect: QRectF, color: QColor, arm: float = 5.0, width: float = 1.8
+    ) -> None:
+        """Draw crisp L-shaped tactical reticle corner brackets around `rect`."""
+        painter.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap))
+        l, t, r, b = rect.left(), rect.top(), rect.right(), rect.bottom()
+        a = min(arm, rect.width() * 0.45, rect.height() * 0.45)
+        # Top-left
+        painter.drawLine(QPointF(l, t + a), QPointF(l, t))
+        painter.drawLine(QPointF(l, t), QPointF(l + a, t))
+        # Top-right
+        painter.drawLine(QPointF(r - a, t), QPointF(r, t))
+        painter.drawLine(QPointF(r, t), QPointF(r, t + a))
+        # Bottom-left
+        painter.drawLine(QPointF(l, b - a), QPointF(l, b))
+        painter.drawLine(QPointF(l, b), QPointF(l + a, b))
+        # Bottom-right
+        painter.drawLine(QPointF(r - a, b), QPointF(r, b))
+        painter.drawLine(QPointF(r, b), QPointF(r, b - a))
+
+    def _draw_transfer_overlay(self, painter: QPainter, cr: QRectF, ir: QRectF) -> None:
+        assert self._grid is not None
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        now = time.monotonic()
+
+        # 1) Fading recent-transfer trails
+        for t_src, t_dst, exp in self._transfer_trails:
+            alpha = max(0.0, min(1.0, (exp - now) / 1.4))
+            if alpha <= 0.01:
+                continue
+            tsr, tsc = self._grid.lcn_to_row_col(t_src)
+            tdr, tdc = self._grid.lcn_to_row_col(t_dst)
+            p0 = self._cell_rect(tsr, tsc, ir).center()
+            p2 = self._cell_rect(tdr, tdc, ir).center()
+            _, t_path = self._bezier_arc_points(p0, p2, cr)
+            trail_col = QColor(56, 189, 248, int(alpha * 105))
+            painter.setPen(QPen(trail_col, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(t_path)
+            flash_col = QColor(16, 185, 129, int(alpha * 145))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(flash_col))
+            painter.drawEllipse(p2, 2.5 + (1.0 - alpha) * 4.0, 2.5 + (1.0 - alpha) * 4.0)
+
+        if self._active_src_lcn is None or self._active_dst_lcn is None:
+            painter.restore()
+            return
+
+        sr, sc = self._grid.lcn_to_row_col(self._active_src_lcn)
+        dr, dc = self._grid.lcn_to_row_col(self._active_dst_lcn)
+        s_rect = self._cell_rect(sr, sc, ir).adjusted(-2.5, -2.5, 2.5, 2.5)
+        d_rect = self._cell_rect(dr, dc, ir).adjusted(-2.5, -2.5, 2.5, 2.5)
+
+        # Optional span highlight for multi-cell moves (up to 16 cells)
+        if self._active_clusters > 0:
+            span_cells = min(
+                16,
+                max(1, (self._active_clusters + self._grid.clusters_per_cell - 1) // self._grid.clusters_per_cell),
+            )
+            s_cell0 = self._grid.lcn_to_cell(self._active_src_lcn)
+            d_cell0 = self._grid.lcn_to_cell(self._active_dst_lcn)
+            for k in range(span_cells):
+                sc_k = min(self._grid.total_cells - 1, s_cell0 + k)
+                dc_k = min(self._grid.total_cells - 1, d_cell0 + k)
+                painter.fillRect(
+                    self._cell_rect(sc_k // self._grid.cols, sc_k % self._grid.cols, ir),
+                    QColor(249, 115, 22, 75),
+                )
+                painter.fillRect(
+                    self._cell_rect(dc_k // self._grid.cols, dc_k % self._grid.cols, ir),
+                    QColor(16, 185, 129, 85),
+                )
+
+        p0 = s_rect.center()
+        p2 = d_rect.center()
+        p1, arc_path = self._bezier_arc_points(p0, p2, cr)
+
+        # 2) Outer soft glow along trajectory
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(56, 189, 248, 48), 6.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawPath(arc_path)
+
+        # 3) Main gradient trajectory arc (Source Amber -> Sky -> Target Emerald)
+        arc_grad = QLinearGradient(p0, p2)
+        arc_grad.setColorAt(0.0, QColor("#f97316"))
+        arc_grad.setColorAt(0.5, QColor("#38bdf8"))
+        arc_grad.setColorAt(1.0, QColor("#10b981"))
+        painter.setPen(QPen(QBrush(arc_grad), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawPath(arc_path)
+
+        # 4) 3 staggered comet packets flowing from source to destination
+        for k in range(3):
+            t = (self._transfer_phase + k / 3.0) % 1.0
+            tail_t = max(0.0, t - 0.08)
+            tail_pt, _ = self._quad_bezier_eval(p0, p1, p2, tail_t)
+            head_pt, _ = self._quad_bezier_eval(p0, p1, p2, t)
+            painter.setPen(QPen(QColor(56, 189, 248, 175), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(tail_pt, head_pt)
+            halo_col = QColor(16, 185, 129, 140) if t > 0.65 else QColor(56, 189, 248, 150)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(halo_col))
+            painter.drawEllipse(head_pt, 5.2, 5.2)
+            painter.setBrush(QBrush(QColor("#f8fafc")))
+            painter.drawEllipse(head_pt, 2.4, 2.4)
+
+        # 5) Directional chevron arrowhead at destination tip
+        tip_pt, tip_tan = self._quad_bezier_eval(p0, p1, p2, 0.96)
+        t_len = math.hypot(tip_tan.x(), tip_tan.y())
+        if t_len > 1e-3:
+            ux, uy = tip_tan.x() / t_len, tip_tan.y() / t_len
+            px, py = -uy, ux
+            arr_base = QPointF(p2.x() - ux * 9.0, p2.y() - uy * 9.0)
+            wing1 = QPointF(arr_base.x() + px * 4.5, arr_base.y() + py * 4.5)
+            wing2 = QPointF(arr_base.x() - px * 4.5, arr_base.y() - py * 4.5)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor("#10b981")))
+            painter.drawPolygon(QPolygonF([p2, wing1, wing2]))
+
+        # 6) Source & Destination tactical corner brackets + sonar rings
+        self._draw_corner_brackets(painter, s_rect, QColor("#f97316"), arm=5.5, width=2.0)
+        self._draw_corner_brackets(painter, d_rect, QColor("#10b981"), arm=5.5, width=2.0)
+
+        src_r = 6.0 + (1.0 - self._transfer_phase) * 9.0
+        src_alpha = int(self._transfer_phase * 170)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(249, 115, 22, src_alpha), 1.4))
+        painter.drawEllipse(p0, src_r, src_r)
+
+        dst_r = 5.0 + self._transfer_phase * 13.0
+        dst_alpha = int((1.0 - self._transfer_phase) * 200)
+        painter.setPen(QPen(QColor(16, 185, 129, dst_alpha), 1.6))
+        painter.drawEllipse(p2, dst_r, dst_r)
+
+        # 7) Compact floating telemetry HUD pill near arc midpoint
+        mid_pt, _ = self._quad_bezier_eval(p0, p1, p2, 0.5)
+        hud_parts = [f"S{sr}:{sc} -> S{dr}:{dc}"]
+        if self._active_speed_mb_s > 0.05:
+            hud_parts.append(f"{self._active_speed_mb_s:.1f} MB/s")
+        if self._active_label:
+            short_name = self._active_label if len(self._active_label) <= 22 else f"{self._active_label[:19]}..."
+            hud_parts.append(short_name)
+        hud_text = " · ".join(hud_parts)
+
+        font = painter.font()
+        font.setFamily("Consolas")
+        font.setPointSize(8)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        pill_w = fm.horizontalAdvance(hud_text) + 16
+        pill_h = 20.0
+        px_pill = max(cr.left() + 8.0, min(cr.right() - pill_w - 8.0, mid_pt.x() - pill_w * 0.5))
+        py_pill = max(cr.top() + 8.0, min(cr.bottom() - pill_h - 8.0, mid_pt.y() - pill_h - 6.0))
+        pill_rect = QRectF(px_pill, py_pill, pill_w, pill_h)
+
+        painter.setPen(QPen(QColor("#38bdf8"), 1.0))
+        painter.setBrush(QBrush(QColor(12, 15, 20, 224)))
+        painter.drawRoundedRect(pill_rect, 4.0, 4.0)
+        painter.setPen(QColor("#e6edf5"))
+        painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, hud_text)
+
+        painter.restore()
 
     def _draw_ghost_preview(self, painter: QPainter, cr: QRectF, ir: QRectF) -> None:
         assert self._grid is not None
