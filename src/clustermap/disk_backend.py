@@ -1,0 +1,624 @@
+"""Disk backends: SimulatedHddBackend and WindowsNtfsBackend."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import os
+import random
+import threading
+import time
+from typing import Callable
+
+import numpy as np
+
+from clustermap import win32_api
+from clustermap.models import (
+    Extent,
+    FileEntry,
+    FileGroup,
+    ProblematicFile,
+    VolumeInfo,
+    classify_file,
+)
+from clustermap.speed_model import HddSpeedModel
+
+ScanProgressCallback = Callable[[int, int, str, VolumeInfo | None, bytes | None], None]
+
+
+class DiskBackend(ABC):
+    """Abstract interface for scanning, inspecting, and relocating disk clusters."""
+
+    @property
+    @abstractmethod
+    def volume_info(self) -> VolumeInfo | None:
+        ...
+
+    @property
+    @abstractmethod
+    def files(self) -> list[FileEntry]:
+        ...
+
+    @property
+    @abstractmethod
+    def problematic_files(self) -> list[ProblematicFile]:
+        ...
+
+    @abstractmethod
+    def scan(
+        self,
+        progress_cb: ScanProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> VolumeInfo:
+        ...
+
+    @abstractmethod
+    def get_bitmap_bytes(self) -> bytes:
+        ...
+
+    @abstractmethod
+    def move_file_to_lcn(
+        self, file_entry: FileEntry, target_lcn: int
+    ) -> tuple[bool, ProblematicFile | None]:
+        ...
+
+    @abstractmethod
+    def measure_read_speed(self, file_entry: FileEntry) -> float | None:
+        ...
+
+    def close(self) -> None:
+        """Release any open OS handles."""
+        return None
+
+
+class SimulatedHddBackend(DiskBackend):
+    """Deterministic simulated 7200 RPM HDD with real cluster bitmap and collision tracking."""
+
+    def __init__(self, drive_letter: str = "SIM:", seed: int = 42) -> None:
+        self._drive_letter = drive_letter
+        self._seed = seed
+        self._total_clusters = 262_144
+        self._bytes_per_cluster = 65_536  # 64 KB -> ~17.18 GB exact cluster math
+        self._bitmap = np.zeros(self._total_clusters, dtype=np.uint8)
+        self._owner = np.full(self._total_clusters, -1, dtype=np.int32)
+        self._files: list[FileEntry] = []
+        self._file_by_id: dict[int, FileEntry] = {}
+        self._problematic: list[ProblematicFile] = []
+        self._volume_info: VolumeInfo | None = None
+        self._rng = random.Random(seed)
+        self._lock = threading.Lock()
+
+    @property
+    def volume_info(self) -> VolumeInfo | None:
+        return self._volume_info
+
+    @property
+    def files(self) -> list[FileEntry]:
+        return self._files
+
+    @property
+    def problematic_files(self) -> list[ProblematicFile]:
+        return self._problematic
+
+    def _allocate_range(self, file_id: int, lcn: int, length: int) -> bool:
+        if lcn < 0 or lcn + length > self._total_clusters:
+            return False
+        if np.any(self._bitmap[lcn : lcn + length]):
+            return False
+        self._bitmap[lcn : lcn + length] = 1
+        self._owner[lcn : lcn + length] = file_id
+        return True
+
+    def _find_free_gap(self, length: int, start_hint: int = 0) -> int:
+        """Find first contiguous free run of `length` clusters starting at `start_hint`."""
+        free = self._bitmap == 0
+        if start_hint > 0:
+            idx = self._find_gap_in_slice(free[start_hint:], length)
+            if idx >= 0:
+                return start_hint + idx
+        return self._find_gap_in_slice(free, length)
+
+    @staticmethod
+    def _find_gap_in_slice(free_mask: np.ndarray, length: int) -> int:
+        if length <= 0 or len(free_mask) < length:
+            return -1
+        # Fast run-length scan using padded diff
+        padded = np.concatenate(([False], free_mask, [False]))
+        diffs = np.diff(padded.astype(np.int8))
+        starts = np.where(diffs == 1)[0]
+        ends = np.where(diffs == -1)[0]
+        lengths = ends - starts
+        valid = np.where(lengths >= length)[0]
+        if len(valid) == 0:
+            return -1
+        return int(starts[valid[0]])
+
+    def scan(
+        self,
+        progress_cb: ScanProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> VolumeInfo:
+        with self._lock:
+            self._rng = random.Random(self._seed)
+            self._bitmap.fill(0)
+            self._owner.fill(-1)
+            self._files.clear()
+            self._file_by_id.clear()
+            self._problematic.clear()
+
+            total_bytes = self._total_clusters * self._bytes_per_cluster
+            mft_start = int(self._total_clusters * 0.12)
+            mft_end = int(self._total_clusters * 0.15)
+            vinfo = VolumeInfo(
+                drive_letter=self._drive_letter,
+                label="Simülasyon HDD (Demo)",
+                filesystem="NTFS",
+                total_bytes=total_bytes,
+                free_bytes=total_bytes,
+                bytes_per_cluster=self._bytes_per_cluster,
+                total_clusters=self._total_clusters,
+                mft_start_lcn=mft_start,
+                mft_zone_start=mft_start,
+                mft_zone_end=mft_end,
+                is_ssd=False,
+                is_simulated=True,
+                rpm_estimate=7200,
+            )
+            self._volume_info = vinfo
+
+            next_id = 1
+
+            def add_fixed_file(
+                path: str,
+                lcn: int,
+                clusters: int,
+                is_system: bool = False,
+                is_locked: bool = False,
+                lock_reason: str = "",
+            ) -> None:
+                nonlocal next_id
+                if not self._allocate_range(next_id, lcn, clusters):
+                    return
+                grp = classify_file(path, is_system=is_system, is_locked=is_locked)
+                entry = FileEntry(
+                    file_id=next_id,
+                    path=path,
+                    name=os.path.basename(path),
+                    size_bytes=clusters * self._bytes_per_cluster,
+                    cluster_count=clusters,
+                    extents=[Extent(vcn=0, lcn=lcn, length=clusters)],
+                    group=grp,
+                    is_locked=is_locked,
+                    is_system=is_system,
+                    lock_reason=lock_reason,
+                )
+                self._files.append(entry)
+                self._file_by_id[next_id] = entry
+                if is_locked:
+                    self._problematic.append(
+                        ProblematicFile(
+                            path=path,
+                            size_bytes=entry.size_bytes,
+                            fragments=1,
+                            win32_error=32 if not is_system else 5,
+                            reason_code="SISTEM_KILIDI" if is_system else "DOSYA_KULLANIMDA",
+                            reason_detail=lock_reason or "Dosya sistem tarafından kilitli.",
+                            lcn_start=lcn,
+                        )
+                    )
+                next_id += 1
+
+            # Seed MFT & locked system files
+            add_fixed_file(
+                "SIM:\\$MFT",
+                mft_start,
+                2800,
+                is_system=True,
+                is_locked=True,
+                lock_reason="NTFS Ana Dosya Tablosu ($MFT) taşınamaz.",
+            )
+            add_fixed_file(
+                "SIM:\\pagefile.sys",
+                int(self._total_clusters * 0.04),
+                6400,
+                is_system=True,
+                is_locked=True,
+                lock_reason="Windows sanal bellek dosyası aktif kullanımda.",
+            )
+            add_fixed_file(
+                "SIM:\\hiberfil.sys",
+                int(self._total_clusters * 0.45),
+                4800,
+                is_system=True,
+                is_locked=True,
+                lock_reason="Hazırda bekletme dosyası çekirdek tarafından kilitli.",
+            )
+            add_fixed_file(
+                "SIM:\\Windows\\System32\\ntoskrnl.exe",
+                int(self._total_clusters * 0.08),
+                420,
+                is_system=False,
+                is_locked=True,
+                lock_reason="Çekirdek yürütülebilir dosyası kullanımda (Win32 Hata 32).",
+            )
+
+            templates: list[tuple[str, tuple[int, int], float]] = [
+                # (dir_prefix_and_ext, (min_cl, max_cl), zone_hint)
+                ("SIM:\\Apps\\DevSuite\\bin\\app_{i}.exe", (60, 260), 0.06),
+                ("SIM:\\Apps\\Engine\\core_{i}.dll", (40, 200), 0.16),
+                ("SIM:\\Games\\StarField\\data_{i}.pak", (350, 1600), 0.28),
+                ("SIM:\\Games\\Archive\\backup_{i}.7z", (280, 1100), 0.55),
+                ("SIM:\\Media\\4K_Footage\\clip_{i}.mkv", (380, 1700), 0.48),
+                ("SIM:\\Media\\Music\\master_{i}.flac", (80, 300), 0.62),
+                ("SIM:\\Design\\RawPhotos\\shot_{i}.psd", (120, 520), 0.35),
+                ("SIM:\\Projects\\Repo\\module_{i}.py", (20, 100), 0.20),
+                ("SIM:\\Docs\\Reports\\report_{i}.pdf", (25, 180), 0.68),
+                ("SIM:\\Temp\\Cache\\blob_{i}.dat", (30, 180), 0.72),
+            ]
+
+            total_seed = 320
+            for idx in range(total_seed):
+                if cancel_event and cancel_event.is_set():
+                    break
+                tmpl, (cmin, cmax), zone_hint = templates[idx % len(templates)]
+                path = tmpl.format(i=idx + 1)
+                total_cl = self._rng.randint(cmin, cmax)
+
+                # Make ~55 files noticeably fragmented (2 to 12 fragments)
+                is_frag = idx % 8 == 0
+                extents: list[Extent] = []
+                if not is_frag:
+                    hint_lcn = int(self._total_clusters * min(0.92, max(0.01, zone_hint + self._rng.uniform(-0.08, 0.12))))
+                    lcn = self._find_free_gap(total_cl, hint_lcn)
+                    if lcn >= 0 and self._allocate_range(next_id, lcn, total_cl):
+                        extents.append(Extent(vcn=0, lcn=lcn, length=total_cl))
+                else:
+                    n_frags = self._rng.randint(3, 10)
+                    remaining = total_cl
+                    vcn = 0
+                    for f_i in range(n_frags):
+                        part = remaining if f_i == n_frags - 1 else max(8, remaining // (n_frags - f_i))
+                        if part <= 0:
+                            break
+                        scatter_hint = int(self._total_clusters * self._rng.uniform(0.02, 0.88))
+                        lcn = self._find_free_gap(part, scatter_hint)
+                        if lcn >= 0 and self._allocate_range(next_id, lcn, part):
+                            extents.append(Extent(vcn=vcn, lcn=lcn, length=part))
+                            vcn += part
+                            remaining -= part
+                        else:
+                            break
+
+                if extents:
+                    actual_cl = sum(e.length for e in extents)
+                    entry = FileEntry(
+                        file_id=next_id,
+                        path=path,
+                        name=os.path.basename(path),
+                        size_bytes=actual_cl * self._bytes_per_cluster,
+                        cluster_count=actual_cl,
+                        extents=extents,
+                        group=classify_file(path),
+                        is_locked=False,
+                        is_system=False,
+                    )
+                    self._files.append(entry)
+                    self._file_by_id[next_id] = entry
+                    next_id += 1
+
+                if progress_cb and (idx % 45 == 0 or idx == total_seed - 1):
+                    used_cl = int(np.count_nonzero(self._bitmap))
+                    vinfo.free_bytes = (self._total_clusters - used_cl) * self._bytes_per_cluster
+                    progress_cb(idx + 1, total_seed, path, vinfo, self.get_bitmap_bytes())
+
+            used_cl = int(np.count_nonzero(self._bitmap))
+            vinfo.free_bytes = (self._total_clusters - used_cl) * self._bytes_per_cluster
+            return vinfo
+
+    def get_bitmap_bytes(self) -> bytes:
+        with self._lock:
+            return np.packbits(self._bitmap, bitorder="little").tobytes()
+
+    def get_cluster_owners_snapshot(self) -> np.ndarray:
+        with self._lock:
+            return self._owner.copy()
+
+    def move_file_to_lcn(
+        self, file_entry: FileEntry, target_lcn: int
+    ) -> tuple[bool, ProblematicFile | None]:
+        with self._lock:
+            if file_entry.is_locked or file_entry.is_system:
+                err_code = 5 if file_entry.is_system else 32
+                code_str, detail = win32_api.describe_win32_error(err_code)
+                prob = ProblematicFile(
+                    path=file_entry.path,
+                    size_bytes=file_entry.size_bytes,
+                    fragments=file_entry.fragment_count,
+                    win32_error=err_code,
+                    reason_code=code_str,
+                    reason_detail=file_entry.lock_reason or detail,
+                    lcn_start=file_entry.start_lcn,
+                )
+                return (False, prob)
+
+            cl = file_entry.cluster_count
+            if target_lcn < 0 or target_lcn + cl > self._total_clusters:
+                code_str, detail = win32_api.describe_win32_error(87)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=87,
+                        reason_code=code_str,
+                        reason_detail=detail,
+                        lcn_start=file_entry.start_lcn,
+                    ),
+                )
+
+            # Check collision against other files
+            target_owners = self._owner[target_lcn : target_lcn + cl]
+            blocking = target_owners[(target_owners != -1) & (target_owners != file_entry.file_id)]
+            if len(blocking) > 0:
+                code_str, detail = win32_api.describe_win32_error(183)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=183,
+                        reason_code=code_str,
+                        reason_detail=detail,
+                        lcn_start=target_lcn,
+                    ),
+                )
+
+            # Clear old extents and assign new contiguous extent
+            for ext in file_entry.extents:
+                self._bitmap[ext.lcn : ext.lcn + ext.length] = 0
+                self._owner[ext.lcn : ext.lcn + ext.length] = -1
+
+            self._bitmap[target_lcn : target_lcn + cl] = 1
+            self._owner[target_lcn : target_lcn + cl] = file_entry.file_id
+            file_entry.extents = [Extent(vcn=0, lcn=target_lcn, length=cl)]
+            return (True, None)
+
+    def measure_read_speed(self, file_entry: FileEntry) -> float | None:
+        if not self._volume_info:
+            return None
+        model = HddSpeedModel(rpm=self._volume_info.rpm_estimate)
+        mb_s, _, _, _ = model.estimate_files_read_speed(
+            [file_entry], self._total_clusters, self._bytes_per_cluster
+        )
+        # Small realistic variance (+/- 1.5%)
+        jitter = self._rng.uniform(-0.015, 0.015)
+        return max(1.0, mb_s * (1.0 + jitter))
+
+    def simulate_background_defrag_tick(self) -> FileEntry | None:
+        """Move one fragmented file to a contiguous gap to demonstrate live bitmap watching."""
+        with self._lock:
+            frag_files = [
+                f for f in self._files if f.is_fragmented and not f.is_locked and not f.is_system
+            ]
+            if not frag_files:
+                return None
+            target = frag_files[0]
+            gap = self._find_free_gap(target.cluster_count, 0)
+            if gap < 0:
+                return None
+            for ext in target.extents:
+                self._bitmap[ext.lcn : ext.lcn + ext.length] = 0
+                self._owner[ext.lcn : ext.lcn + ext.length] = -1
+            self._bitmap[gap : gap + target.cluster_count] = 1
+            self._owner[gap : gap + target.cluster_count] = target.file_id
+            target.extents = [Extent(vcn=0, lcn=gap, length=target.cluster_count)]
+            return target
+
+
+class WindowsNtfsBackend(DiskBackend):
+    """Real Windows NTFS backend using official Kernel32 FSCTLs."""
+
+    def __init__(self, drive_letter: str) -> None:
+        self._drive_letter = drive_letter.rstrip("\\")
+        self._vol_handle: int | None = None
+        self._volume_info: VolumeInfo | None = None
+        self._files: list[FileEntry] = []
+        self._problematic: list[ProblematicFile] = []
+
+    @property
+    def volume_info(self) -> VolumeInfo | None:
+        return self._volume_info
+
+    @property
+    def files(self) -> list[FileEntry]:
+        return self._files
+
+    @property
+    def problematic_files(self) -> list[ProblematicFile]:
+        return self._problematic
+
+    def _ensure_handle(self) -> int:
+        if self._vol_handle is None:
+            self._vol_handle = win32_api.open_volume(self._drive_letter)
+        return self._vol_handle
+
+    def close(self) -> None:
+        win32_api.close_handle(self._vol_handle)
+        self._vol_handle = None
+
+    def scan(
+        self,
+        progress_cb: ScanProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> VolumeInfo:
+        self._files.clear()
+        self._problematic.clear()
+
+        handle = self._ensure_handle()
+        ntfs = win32_api.get_ntfs_volume_data(handle)
+        total_clusters = ntfs["total_clusters"]
+        bytes_per_cluster = ntfs["bytes_per_cluster"]
+        free_clusters = ntfs["free_clusters"]
+
+        drives = {d.drive_letter.upper(): d for d in win32_api.list_real_drives()}
+        summary = drives.get(self._drive_letter.upper())
+
+        vinfo = VolumeInfo(
+            drive_letter=self._drive_letter,
+            label=summary.label if summary else "Yerel Disk",
+            filesystem=summary.filesystem if summary else "NTFS",
+            total_bytes=total_clusters * bytes_per_cluster,
+            free_bytes=free_clusters * bytes_per_cluster,
+            bytes_per_cluster=bytes_per_cluster,
+            total_clusters=total_clusters,
+            mft_start_lcn=ntfs["mft_start_lcn"],
+            mft_zone_start=ntfs["mft_zone_start"],
+            mft_zone_end=ntfs["mft_zone_end"],
+            is_ssd=summary.is_ssd if summary else False,
+            is_simulated=False,
+            rpm_estimate=7200,
+        )
+        self._volume_info = vinfo
+
+        _, _, bitmap_bytes = win32_api.get_volume_bitmap(handle, total_clusters)
+        if progress_cb:
+            progress_cb(0, 0, f"{self._drive_letter}\\ (Bitmap okundu)", vinfo, bitmap_bytes)
+
+        root = f"{self._drive_letter}\\"
+        stack = [root]
+        scanned = 0
+        next_id = 1
+
+        while stack:
+            if cancel_event and cancel_event.is_set():
+                break
+            cur_dir = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        if cancel_event and cancel_event.is_set():
+                            break
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            stat = entry.stat(follow_symlinks=False)
+                            size_bytes = stat.st_size
+                            if size_bytes == 0:
+                                continue
+
+                            extents, err = win32_api.get_file_extents(entry.path)
+                            is_locked = err is not None
+                            lock_reason = ""
+                            if err is not None:
+                                code_str, detail = win32_api.describe_win32_error(err)
+                                lock_reason = detail
+                                self._problematic.append(
+                                    ProblematicFile(
+                                        path=entry.path,
+                                        size_bytes=size_bytes,
+                                        fragments=0,
+                                        win32_error=err,
+                                        reason_code=code_str,
+                                        reason_detail=detail,
+                                    )
+                                )
+
+                            cl_count = sum(e.length for e in extents)
+                            if cl_count == 0 and not is_locked:
+                                # Resident small file stored directly inside MFT record
+                                continue
+
+                            is_sys = "\\windows\\" in entry.path.lower() or "\\system volume information\\" in entry.path.lower()
+                            f_entry = FileEntry(
+                                file_id=next_id,
+                                path=entry.path,
+                                name=entry.name,
+                                size_bytes=size_bytes,
+                                cluster_count=max(cl_count, (size_bytes + bytes_per_cluster - 1) // bytes_per_cluster),
+                                extents=extents,
+                                group=classify_file(entry.path, is_system=is_sys, is_locked=is_locked),
+                                is_locked=is_locked,
+                                is_system=is_sys,
+                                lock_reason=lock_reason,
+                            )
+                            self._files.append(f_entry)
+                            next_id += 1
+                            scanned += 1
+                            if progress_cb and scanned % 200 == 0:
+                                progress_cb(scanned, 0, entry.path, None, None)
+                        except OSError as exc:
+                            err_no = getattr(exc, "winerror", 5) or 5
+                            code_str, detail = win32_api.describe_win32_error(err_no)
+                            self._problematic.append(
+                                ProblematicFile(
+                                    path=entry.path,
+                                    size_bytes=0,
+                                    fragments=0,
+                                    win32_error=err_no,
+                                    reason_code=code_str,
+                                    reason_detail=detail,
+                                )
+                            )
+            except OSError as exc:
+                err_no = getattr(exc, "winerror", 5) or 5
+                code_str, detail = win32_api.describe_win32_error(err_no)
+                self._problematic.append(
+                    ProblematicFile(
+                        path=cur_dir,
+                        size_bytes=0,
+                        fragments=0,
+                        win32_error=err_no,
+                        reason_code=code_str,
+                        reason_detail=detail,
+                    )
+                )
+
+        if progress_cb:
+            progress_cb(scanned, scanned, f"{self._drive_letter}\\ Tarama tamamlandı", vinfo, self.get_bitmap_bytes())
+        return vinfo
+
+    def get_bitmap_bytes(self) -> bytes:
+        handle = self._ensure_handle()
+        hint = self._volume_info.total_clusters if self._volume_info else 1_000_000
+        _, _, raw = win32_api.get_volume_bitmap(handle, hint)
+        return raw
+
+    def move_file_to_lcn(
+        self, file_entry: FileEntry, target_lcn: int
+    ) -> tuple[bool, ProblematicFile | None]:
+        handle = self._ensure_handle()
+        cursor_lcn = target_lcn
+        for ext in file_entry.extents:
+            ok, err = win32_api.move_file_extents(
+                handle,
+                file_entry.path,
+                starting_vcn=ext.vcn,
+                target_lcn=cursor_lcn,
+                cluster_count=ext.length,
+            )
+            if not ok:
+                code_str, detail = win32_api.describe_win32_error(err)
+                prob = ProblematicFile(
+                    path=file_entry.path,
+                    size_bytes=file_entry.size_bytes,
+                    fragments=file_entry.fragment_count,
+                    win32_error=err,
+                    reason_code=code_str,
+                    reason_detail=detail,
+                    lcn_start=cursor_lcn,
+                )
+                return (False, prob)
+            cursor_lcn += ext.length
+
+        # Re-query NTFS to verify exact post-move extents
+        new_extents, q_err = win32_api.get_file_extents(file_entry.path)
+        if q_err is None and new_extents:
+            file_entry.extents = new_extents
+        return (True, None)
+
+    def measure_read_speed(self, file_entry: FileEntry) -> float | None:
+        return win32_api.measure_file_read_speed_mb_s(file_entry.path)

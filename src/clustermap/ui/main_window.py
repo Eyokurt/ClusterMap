@@ -1,0 +1,692 @@
+"""Main application window for ClusterMap."""
+
+from __future__ import annotations
+
+import datetime
+import subprocess
+import sys
+
+import numpy as np
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSplitter,
+    QToolBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from clustermap import win32_api
+from clustermap.defrag_engine import (
+    DefragWorker,
+    LiveWatcherWorker,
+    PlacementWorker,
+    ScanWorker,
+)
+from clustermap.disk_backend import DiskBackend, SimulatedHddBackend, WindowsNtfsBackend
+from clustermap.map_projection import DiskMapGrid
+from clustermap.models import (
+    DefragProgress,
+    DriveSummary,
+    FileEntry,
+    MoveMode,
+    MoveOperationReport,
+    PlacementSpeedEstimate,
+    ProblematicFile,
+    VolumeInfo,
+)
+from clustermap.speed_model import HddSpeedModel
+from clustermap.ui.bottom_tabs import BottomTabs
+from clustermap.ui.disk_map_widget import DiskMapWidget
+from clustermap.ui.group_legend_panel import GroupLegendPanel
+from clustermap.ui.icons import make_icon
+from clustermap.ui.speed_panel import SpeedPanel
+from clustermap.ui.theme import (
+    ACCENT,
+    BG_ELEVATED,
+    BORDER_SUBTLE,
+    DANGER,
+    MONO_FONT,
+    SUCCESS,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    WARNING,
+    format_bytes,
+    format_duration,
+)
+
+
+class MainWindow(QMainWindow):
+    """Primary ClusterMap window."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("ClusterMap — Şeffaf Disk Haritası ve Defrag Motoru")
+        self.resize(1380, 860)
+
+        self._backend: DiskBackend | None = None
+        self._grid: DiskMapGrid | None = None
+        self._speed_model = HddSpeedModel(rpm=7200)
+        self._last_placed_estimate: PlacementSpeedEstimate | None = None
+        self._last_placed_files: list[FileEntry] = []
+        self._problematic_all: list[ProblematicFile] = []
+
+        self._scan_worker: ScanWorker | None = None
+        self._place_worker: PlacementWorker | None = None
+        self._defrag_worker: DefragWorker | None = None
+        self._watcher_worker: LiveWatcherWorker | None = None
+
+        self._watcher_timer = QTimer(self)
+        self._watcher_timer.setInterval(250)
+        self._watcher_timer.timeout.connect(self._on_watcher_fade_tick)
+
+        self._build_toolbar()
+        self._build_central_ui()
+        self._populate_drives()
+        self._update_admin_badge()
+
+    def _build_toolbar(self) -> None:
+        tb = QToolBar("Ana Araç Çubuğu")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+
+        drive_lbl = QLabel("Sürücü:")
+        drive_lbl.setStyleSheet(f"color: {TEXT_SECONDARY}; margin-right: 4px;")
+        tb.addWidget(drive_lbl)
+
+        self._drive_combo = QComboBox()
+        self._drive_combo.setMinimumWidth(180)
+        self._drive_combo.setMaximumWidth(220)
+        tb.addWidget(self._drive_combo)
+
+        self._scan_btn = QPushButton("Diski Tara")
+        self._scan_btn.setObjectName("PrimaryButton")
+        self._scan_btn.setIcon(make_icon("scan", "#061018", 15))
+        self._scan_btn.clicked.connect(self.start_scan)
+        tb.addWidget(self._scan_btn)
+
+        tb.addSeparator()
+
+        self._defrag_btn = QPushButton("Parçalıları Birleştir")
+        self._defrag_btn.setIcon(make_icon("play", TEXT_PRIMARY, 15))
+        self._defrag_btn.setEnabled(False)
+        self._defrag_btn.clicked.connect(lambda: self.start_defrag(None))
+        tb.addWidget(self._defrag_btn)
+
+        self._pause_btn = QPushButton("Duraklat")
+        self._pause_btn.setIcon(make_icon("pause", TEXT_PRIMARY, 15))
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.clicked.connect(self.toggle_pause_defrag)
+        tb.addWidget(self._pause_btn)
+
+        self._stop_btn = QPushButton("Durdur")
+        self._stop_btn.setIcon(make_icon("stop", TEXT_PRIMARY, 15))
+        self._stop_btn.setEnabled(False)
+        self._stop_btn.clicked.connect(self.stop_active_jobs)
+        tb.addWidget(self._stop_btn)
+
+        tb.addSeparator()
+
+        self._watch_btn = QPushButton("Canlı İzleyici")
+        self._watch_btn.setToolTip("Windows Defrag veya diğer işlemlerin disk üzerindeki canlı küme değişikliklerini izler")
+        self._watch_btn.setIcon(make_icon("eye", TEXT_PRIMARY, 15))
+        self._watch_btn.setCheckable(True)
+        self._watch_btn.setEnabled(False)
+        self._watch_btn.toggled.connect(self.toggle_live_watcher)
+        tb.addWidget(self._watch_btn)
+
+        tb.addSeparator()
+
+        mode_lbl = QLabel("Bırakma Modu:")
+        mode_lbl.setStyleSheet(f"color: {TEXT_SECONDARY}; margin-right: 4px;")
+        tb.addWidget(mode_lbl)
+
+        self._mode_combo = QComboBox()
+        self._mode_combo.addItem("Yer Aç ve Yerleştir", MoveMode.EVACUATE_AND_PLACE)
+        self._mode_combo.addItem("En Yakın Boşluğa Koy", MoveMode.NEAREST_FREE_GAP)
+        tb.addWidget(self._mode_combo)
+
+        cols_lbl = QLabel("Sütun:")
+        cols_lbl.setStyleSheet(f"color: {TEXT_SECONDARY}; margin-left: 6px; margin-right: 4px;")
+        tb.addWidget(cols_lbl)
+
+        self._cols_combo = QComboBox()
+        self._cols_combo.addItem("64", 64)
+        self._cols_combo.addItem("128", 128)
+        self._cols_combo.addItem("256", 256)
+        self._cols_combo.setCurrentIndex(1)
+        self._cols_combo.currentIndexChanged.connect(self._on_cols_changed)
+        tb.addWidget(self._cols_combo)
+
+        self._zoom_reset_btn = QPushButton("1x")
+        self._zoom_reset_btn.setToolTip("Harita yakınlaştırmasını sıfırla")
+        self._zoom_reset_btn.clicked.connect(lambda: self._map_widget.reset_view())
+        tb.addWidget(self._zoom_reset_btn)
+
+        spacer = QWidget()
+        spacer.setMinimumWidth(8)
+        tb.addWidget(spacer)
+
+        self._admin_badge = QLabel()
+        tb.addWidget(self._admin_badge)
+
+        self._elevate_btn = QPushButton("Yönetici Modu")
+        self._elevate_btn.setToolTip("Gerçek NTFS sürücülerini taramak ve taşımak için Yönetici olarak yeniden başlat")
+        self._elevate_btn.setIcon(make_icon("shield", WARNING, 14))
+        self._elevate_btn.clicked.connect(self._relaunch_as_admin)
+        tb.addWidget(self._elevate_btn)
+
+    def _build_central_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(8, 8, 8, 8)
+        main_layout.setSpacing(6)
+
+        # Progress & Telemetry Banner
+        banner = QFrame()
+        banner.setObjectName("PanelCard")
+        b_layout = QHBoxLayout(banner)
+        b_layout.setContentsMargins(10, 6, 10, 6)
+        b_layout.setSpacing(10)
+
+        self._status_lbl = QLabel("Hazır — Bir sürücü seçip 'Diski Tara'ya basın.")
+        self._status_lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 500;")
+        self._telemetry_lbl = QLabel("")
+        self._telemetry_lbl.setStyleSheet(
+            f"color: {ACCENT}; font-family: {MONO_FONT}; font-size: 11px;"
+        )
+        self._progress_bar = QProgressBar()
+        self._progress_bar.setMaximumWidth(280)
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
+        self._progress_bar.setVisible(False)
+
+        b_layout.addWidget(self._status_lbl, 1)
+        b_layout.addWidget(self._telemetry_lbl)
+        b_layout.addWidget(self._progress_bar)
+        main_layout.addWidget(banner)
+
+        # Vertical splitter: Top (Map + Right Sidebar) / Bottom (Tabs)
+        v_split = QSplitter(Qt.Orientation.Vertical)
+
+        h_split = QSplitter(Qt.Orientation.Horizontal)
+        self._map_widget = DiskMapWidget()
+        self._map_widget.cell_clicked.connect(self._on_map_cell_clicked)
+        self._map_widget.drag_preview_changed.connect(self._on_drag_preview)
+        self._map_widget.drop_requested.connect(self._on_drop_requested)
+        self._map_widget.zoom_changed.connect(
+            lambda z: self._zoom_reset_btn.setText(f"{z:.1f}x")
+        )
+
+        # Right sidebar
+        right_panel = QWidget()
+        right_panel.setMinimumWidth(320)
+        right_panel.setMaximumWidth(400)
+        r_layout = QVBoxLayout(right_panel)
+        r_layout.setContentsMargins(0, 0, 0, 0)
+        r_layout.setSpacing(6)
+
+        self._speed_panel = SpeedPanel()
+        self._speed_panel.rpm_changed.connect(self._on_rpm_changed)
+        self._speed_panel.measure_requested.connect(self._on_measure_requested)
+
+        self._legend_panel = GroupLegendPanel()
+        self._legend_panel.group_focused.connect(self._map_widget.set_focused_group)
+
+        r_layout.addWidget(self._speed_panel)
+        r_layout.addWidget(self._legend_panel, 1)
+
+        h_split.addWidget(self._map_widget)
+        h_split.addWidget(right_panel)
+        h_split.setStretchFactor(0, 3)
+        h_split.setStretchFactor(1, 1)
+
+        self._bottom_tabs = BottomTabs()
+        self._bottom_tabs.files_selected.connect(self._on_table_files_selected)
+        self._bottom_tabs.defrag_selected_requested.connect(self._on_defrag_selected)
+
+        v_split.addWidget(h_split)
+        v_split.addWidget(self._bottom_tabs)
+        v_split.setStretchFactor(0, 3)
+        v_split.setStretchFactor(1, 1)
+
+        main_layout.addWidget(v_split, 1)
+        self.statusBar().showMessage("ClusterMap hazır.")
+
+    def _populate_drives(self) -> None:
+        self._drive_combo.clear()
+        self._drive_combo.addItem(
+            "SIM: Simülasyon HDD (Demo — Güvenli Test)",
+            DriveSummary(
+                drive_letter="SIM:",
+                label="Simülasyon HDD",
+                filesystem="NTFS",
+                total_bytes=262_144 * 65_536,
+                free_bytes=0,
+                is_ssd=False,
+                is_simulated=True,
+            ),
+        )
+        try:
+            real_drives = win32_api.list_real_drives()
+        except Exception:
+            real_drives = []
+
+        for d in real_drives:
+            kind = "SSD" if d.is_ssd else "HDD"
+            text = (
+                f"{d.drive_letter} {d.label} ({d.filesystem} · {kind} · "
+                f"{format_bytes(d.free_bytes)} boş / {format_bytes(d.total_bytes)})"
+            )
+            self._drive_combo.addItem(text, d)
+
+    def _update_admin_badge(self) -> None:
+        admin = win32_api.is_admin()
+        if admin:
+            self._admin_badge.setText("Yönetici Yetkisi: Aktif")
+            self._admin_badge.setStyleSheet(
+                f"background-color: #0e2920; color: {SUCCESS}; border: 1px solid {SUCCESS}; "
+                f"border-radius: 4px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
+            )
+            self._elevate_btn.setVisible(False)
+        else:
+            self._admin_badge.setText("Yönetici Değil (Simülasyon Hazır)")
+            self._admin_badge.setStyleSheet(
+                f"background-color: #2b1d0e; color: {WARNING}; border: 1px solid {WARNING}; "
+                f"border-radius: 4px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
+            )
+            self._elevate_btn.setVisible(True)
+
+    def _relaunch_as_admin(self) -> None:
+        try:
+            subprocess.Popen(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f'Start-Process -FilePath "{sys.executable}" -ArgumentList \'-m clustermap\' -Verb RunAs',
+                ]
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Yetki Yükseltme Hatası", str(exc))
+
+    def _log(self, msg: str) -> None:
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self._bottom_tabs.append_log(f"[{ts}] {msg}")
+
+    def _make_backend(self, summary: DriveSummary) -> DiskBackend:
+        if summary.is_simulated:
+            return SimulatedHddBackend(summary.drive_letter)
+        return WindowsNtfsBackend(summary.drive_letter)
+
+    def start_scan(self) -> None:
+        if self._scan_worker and self._scan_worker.isRunning():
+            return
+        self.stop_active_jobs()
+
+        summary = self._drive_combo.currentData()
+        if not isinstance(summary, DriveSummary):
+            return
+
+        if not summary.is_simulated and not win32_api.is_admin():
+            QMessageBox.warning(
+                self,
+                "Yönetici Yetkisi Gerekli",
+                f"{summary.drive_letter} sürücüsünün NTFS bitmap ve sektör haritasını okumak için "
+                "uygulamayı 'Yönetici Olarak Başlat' ile açmalısınız.\n\n"
+                "Yetkisiz test için 'SIM: Simülasyon HDD' seçeneğini kullanabilirsiniz.",
+            )
+            return
+
+        if self._backend is not None:
+            self._backend.close()
+        self._backend = self._make_backend(summary)
+        self._problematic_all.clear()
+        self._last_placed_estimate = None
+        self._speed_panel.update_estimate(None)
+
+        self._scan_btn.setEnabled(False)
+        self._defrag_btn.setEnabled(False)
+        self._watch_btn.setEnabled(False)
+        self._stop_btn.setEnabled(True)
+        self._progress_bar.setVisible(True)
+        self._progress_bar.setRange(0, 0)  # indeterminate until total known
+        self._status_lbl.setText(f"{summary.drive_letter} taranıyor...")
+        self._log(f"Tarama başlatıldı: {summary.drive_letter} ({summary.label})")
+
+        self._scan_worker = ScanWorker(self._backend)
+        self._scan_worker.progress.connect(self._on_scan_progress)
+        self._scan_worker.finished_scan.connect(self._on_scan_finished)
+        self._scan_worker.failed.connect(self._on_worker_failed)
+        self._scan_worker.start()
+
+    def _on_scan_progress(
+        self, cur: int, total: int, path: str, vinfo: VolumeInfo | None, bm_bytes: bytes | None
+    ) -> None:
+        if vinfo is not None and self._grid is None:
+            cols = int(self._cols_combo.currentData() or 128)
+            self._grid = DiskMapGrid(total_clusters=vinfo.total_clusters, cols=cols)
+        if vinfo is not None and self._grid is not None and bm_bytes:
+            self._grid.update_from_bitmap(bm_bytes)
+            self._map_widget.set_grid_data(self._grid, vinfo, self._backend.files if self._backend else [])
+
+        if total > 0:
+            self._progress_bar.setRange(0, total)
+            self._progress_bar.setValue(cur)
+        self._telemetry_lbl.setText(f"{cur:,} dosya")
+        self._status_lbl.setText(f"Taranıyor: {path}")
+
+    def _on_scan_finished(self, vinfo: VolumeInfo) -> None:
+        assert self._backend is not None
+        cols = int(self._cols_combo.currentData() or 128)
+        self._grid = DiskMapGrid(total_clusters=vinfo.total_clusters, cols=cols)
+        self._refresh_full_projection(vinfo)
+
+        self._scan_btn.setEnabled(True)
+        self._defrag_btn.setEnabled(True)
+        self._watch_btn.setEnabled(True)
+        self._stop_btn.setEnabled(False)
+        self._progress_bar.setVisible(False)
+
+        frag_count = sum(1 for f in self._backend.files if f.is_fragmented)
+        self._status_lbl.setText(
+            f"Tarama tamamlandı: {vinfo.drive_letter} · {len(self._backend.files):,} dosya · "
+            f"{frag_count:,} parçalı · {len(self._backend.problematic_files):,} sorunlu/kilitli"
+        )
+        self._telemetry_lbl.setText(
+            f"Boş: {format_bytes(vinfo.free_bytes)} / {format_bytes(vinfo.total_bytes)}"
+        )
+        self._log(
+            f"Tarama tamamlandı: {len(self._backend.files)} dosya, {frag_count} parçalı, "
+            f"{len(self._backend.problematic_files)} sorunlu."
+        )
+
+    def _refresh_full_projection(self, vinfo: VolumeInfo | None = None) -> None:
+        if self._backend is None or self._grid is None:
+            return
+        vi = vinfo or self._backend.volume_info
+        if vi is None:
+            return
+        bm = self._backend.get_bitmap_bytes()
+        self._grid.update_from_bitmap(bm)
+        self._grid.project_files(self._backend.files)
+        self._map_widget.set_grid_data(self._grid, vi, self._backend.files)
+        self._legend_panel.update_groups(self._backend.files, vi.free_bytes)
+        self._bottom_tabs.set_files(self._backend.files)
+        combined_probs = list(self._backend.problematic_files) + self._problematic_all
+        self._bottom_tabs.set_problematic_files(combined_probs)
+
+    def _on_cols_changed(self) -> None:
+        if self._grid is None or self._backend is None or self._backend.volume_info is None:
+            return
+        cols = int(self._cols_combo.currentData() or 128)
+        self._grid.reconfigure(self._backend.volume_info.total_clusters, cols)
+        self._refresh_full_projection()
+
+    def _on_rpm_changed(self, rpm: int) -> None:
+        self._speed_model = HddSpeedModel(rpm=rpm)
+        self._map_widget.set_speed_model(self._speed_model)
+        if self._last_placed_estimate is not None and self._last_placed_files and self._backend and self._backend.volume_info:
+            vi = self._backend.volume_info
+            est = self._speed_model.estimate_placement(
+                label=self._last_placed_estimate.label,
+                files=self._last_placed_files,
+                target_lcn=self._last_placed_estimate.target_lcn,
+                target_row=self._last_placed_estimate.target_row,
+                target_col=self._last_placed_estimate.target_col,
+                total_clusters=vi.total_clusters,
+                bytes_per_cluster=vi.bytes_per_cluster,
+                is_preview=False,
+                measured_mb_s=self._last_placed_estimate.measured_mb_s,
+            )
+            self._last_placed_estimate = est
+            self._speed_panel.update_estimate(est)
+
+    def _on_drag_preview(self, est: PlacementSpeedEstimate | None) -> None:
+        if est is not None:
+            self._speed_panel.update_estimate(est)
+        else:
+            self._speed_panel.update_estimate(self._last_placed_estimate)
+
+    def _on_drop_requested(self, payload: dict, target_lcn: int, row: int, col: int) -> None:
+        if self._backend is None or self._backend.volume_info is None:
+            return
+        if self._place_worker and self._place_worker.isRunning():
+            return
+
+        file_ids = set(payload.get("file_ids", []))
+        files = [f for f in self._backend.files if f.file_id in file_ids]
+        if not files:
+            return
+
+        label = str(payload.get("label", "Seçim"))
+        mode = self._mode_combo.currentData()
+        if not isinstance(mode, MoveMode):
+            mode = MoveMode.EVACUATE_AND_PLACE
+
+        self._status_lbl.setText(f"Yerleştiriliyor: {label} -> Satır {row}, Sütun {col}...")
+        self._progress_bar.setVisible(True)
+        self._progress_bar.setRange(0, 0)
+        self._scan_btn.setEnabled(False)
+        self._defrag_btn.setEnabled(False)
+
+        self._place_worker = PlacementWorker(
+            backend=self._backend,
+            speed_model=self._speed_model,
+            label=label,
+            files_to_place=files,
+            target_lcn=target_lcn,
+            target_row=row,
+            target_col=col,
+            mode=mode,
+        )
+        self._place_worker.status_text.connect(lambda t: self._status_lbl.setText(t))
+        self._place_worker.finished_place.connect(self._on_place_finished)
+        self._place_worker.failed.connect(self._on_worker_failed)
+        self._place_worker.start()
+
+    def _on_place_finished(self, report: MoveOperationReport) -> None:
+        self._progress_bar.setVisible(False)
+        self._scan_btn.setEnabled(True)
+        self._defrag_btn.setEnabled(True)
+
+        if report.errors:
+            self._problematic_all.extend(report.errors)
+            for err in report.errors:
+                self._log(f"UYARI [{err.reason_code}]: {err.path} -> {err.reason_detail}")
+
+        self._refresh_full_projection()
+
+        if report.placed_files:
+            self._last_placed_files = list(report.placed_files)
+            self._map_widget.set_selected_files(report.placed_files)
+        if report.speed_estimate is not None:
+            self._last_placed_estimate = report.speed_estimate
+            self._speed_panel.update_estimate(report.speed_estimate)
+
+        self._status_lbl.setText(
+            f"Yerleştirme tamamlandı: {len(report.placed_files)} dosya taşındı, "
+            f"{len(report.evacuated_files)} dosya tahliye edildi ({report.elapsed_seconds:.2f} sn)."
+        )
+        self._log(
+            f"Yerleştirme: {len(report.placed_files)} dosya -> Satır {report.actual_row}, "
+            f"Sütun {report.actual_col} (LCN {report.actual_start_lcn:,}), "
+            f"{len(report.evacuated_files)} tahliye."
+        )
+
+    def _on_measure_requested(self) -> None:
+        if self._backend is None or not self._last_placed_files:
+            return
+        target = max(self._last_placed_files, key=lambda f: f.size_bytes)
+        mb_s = self._backend.measure_read_speed(target)
+        if self._last_placed_estimate is not None:
+            self._last_placed_estimate.measured_mb_s = mb_s
+        self._speed_panel.set_measured_speed(mb_s)
+        if mb_s is not None:
+            self._log(f"Gerçek okuma testi ({target.name}): {mb_s:.1f} MB/s")
+        else:
+            self._log(f"Gerçek okuma testi başarısız ({target.name})")
+
+    def start_defrag(self, target_files: list[FileEntry] | None = None) -> None:
+        if self._backend is None or self._backend.volume_info is None:
+            return
+        if self._defrag_worker and self._defrag_worker.isRunning():
+            return
+
+        self._scan_btn.setEnabled(False)
+        self._defrag_btn.setEnabled(False)
+        self._pause_btn.setEnabled(True)
+        self._stop_btn.setEnabled(True)
+        self._progress_bar.setVisible(True)
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
+
+        self._defrag_worker = DefragWorker(self._backend, target_files=target_files)
+        self._defrag_worker.progress.connect(self._on_defrag_progress)
+        self._defrag_worker.finished_defrag.connect(self._on_defrag_finished)
+        self._defrag_worker.failed.connect(self._on_worker_failed)
+        self._defrag_worker.start()
+        self._log("Defragmantasyon başlatıldı.")
+
+    def _on_defrag_progress(self, p: DefragProgress) -> None:
+        pct = int((p.processed_files / max(1, p.total_files)) * 100)
+        self._progress_bar.setValue(pct)
+        state = "Duraklatıldı" if p.is_paused else "Birleştiriliyor"
+        self._status_lbl.setText(f"{state}: {p.current_file}")
+        self._telemetry_lbl.setText(
+            f"{p.processed_files}/{p.total_files} · {p.speed_mb_s:.1f} MB/s · Kalan: {format_duration(p.eta_seconds)}"
+        )
+        self._map_widget.set_active_transfer(
+            p.source_lcn if p.source_lcn >= 0 else None,
+            p.target_lcn if p.target_lcn >= 0 else None,
+        )
+        if p.processed_files % 5 == 0:
+            self._refresh_full_projection()
+
+    def _on_defrag_finished(self, moved: int, errors: list[ProblematicFile]) -> None:
+        self._map_widget.set_active_transfer(None, None)
+        self._scan_btn.setEnabled(True)
+        self._defrag_btn.setEnabled(True)
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.setText("Duraklat")
+        self._stop_btn.setEnabled(False)
+        self._progress_bar.setVisible(False)
+
+        if errors:
+            self._problematic_all.extend(errors)
+        self._refresh_full_projection()
+        self._status_lbl.setText(
+            f"Defragmantasyon bitti: {moved} dosya birleştirildi, {len(errors)} sorunlu dosya."
+        )
+        self._telemetry_lbl.setText("")
+        self._log(f"Defrag bitti: {moved} başarılı, {len(errors)} başarısız.")
+
+    def toggle_pause_defrag(self) -> None:
+        if not self._defrag_worker or not self._defrag_worker.isRunning():
+            return
+        if self._defrag_worker.pause_event.is_set():
+            self._defrag_worker.resume()
+            self._pause_btn.setText("Duraklat")
+        else:
+            self._defrag_worker.pause()
+            self._pause_btn.setText("Devam Et")
+
+    def toggle_live_watcher(self, enabled: bool) -> None:
+        if enabled:
+            if self._backend is None or self._backend.volume_info is None:
+                self._watch_btn.setChecked(False)
+                return
+            self._watcher_worker = LiveWatcherWorker(self._backend, poll_interval_s=1.2)
+            self._watcher_worker.bitmap_changed.connect(self._on_watcher_bitmap_changed)
+            self._watcher_worker.status_error.connect(lambda err: self._log(f"İzleyici Hatası: {err}"))
+            self._watcher_worker.start()
+            self._watcher_timer.start()
+            self._status_lbl.setText("Canlı Windows Defrag İzleyici aktif...")
+            self._log("Canlı bitmap izleyici başlatıldı.")
+        else:
+            self._watcher_timer.stop()
+            if self._watcher_worker:
+                self._watcher_worker.stop()
+                self._watcher_worker.wait(1500)
+                self._watcher_worker = None
+            self._status_lbl.setText("Canlı izleyici durduruldu.")
+
+    def _on_watcher_bitmap_changed(
+        self, raw_bm: bytes, added: np.ndarray, freed: np.ndarray, mb_s: float
+    ) -> None:
+        if self._grid is None or self._backend is None:
+            return
+        self._grid.update_from_bitmap(raw_bm)
+        self._grid.project_files(self._backend.files)
+        self._map_widget.push_watcher_pulse(added, freed)
+        self._telemetry_lbl.setText(
+            f"Canlı Değişim: +{len(added):,} / -{len(freed):,} cluster ({mb_s:.1f} MB/s)"
+        )
+
+    def _on_watcher_fade_tick(self) -> None:
+        self._map_widget.tick_watcher_fade()
+
+    def _on_map_cell_clicked(self, row: int, col: int, lcn_start: int) -> None:
+        if self._grid is None:
+            return
+        lcn_s, lcn_e = self._grid.row_col_to_lcn_range(row, col)
+        files = self._grid.files_at_row_col(row, col)
+        self._bottom_tabs.inspect_cell(row, col, lcn_s, lcn_e, files)
+        self._map_widget.set_selected_files(files)
+
+    def _on_table_files_selected(self, file_ids: list[int]) -> None:
+        if self._backend is None:
+            return
+        id_set = set(file_ids)
+        sel = [f for f in self._backend.files if f.file_id in id_set]
+        self._map_widget.set_selected_files(sel)
+
+    def _on_defrag_selected(self, file_ids: list[int]) -> None:
+        if self._backend is None:
+            return
+        id_set = set(file_ids)
+        sel = [f for f in self._backend.files if f.file_id in id_set]
+        if sel:
+            self.start_defrag(sel)
+
+    def _on_worker_failed(self, err: str) -> None:
+        self._progress_bar.setVisible(False)
+        self._scan_btn.setEnabled(True)
+        self._defrag_btn.setEnabled(self._backend is not None and self._backend.volume_info is not None)
+        self._pause_btn.setEnabled(False)
+        self._stop_btn.setEnabled(False)
+        self._status_lbl.setText(f"Hata: {err}")
+        self._log(f"HATA: {err}")
+        QMessageBox.critical(self, "İşlem Hatası", err)
+
+    def stop_active_jobs(self) -> None:
+        if self._scan_worker and self._scan_worker.isRunning():
+            self._scan_worker.cancel_event.set()
+            self._scan_worker.wait(2000)
+        if self._defrag_worker and self._defrag_worker.isRunning():
+            self._defrag_worker.cancel()
+            self._defrag_worker.wait(2000)
+        if self._watcher_worker and self._watcher_worker.isRunning():
+            self._watch_btn.setChecked(False)
+            self._watcher_worker.stop()
+            self._watcher_worker.wait(2000)
+        self._watcher_timer.stop()
+        self._stop_btn.setEnabled(False)
+        self._pause_btn.setEnabled(False)
+        self._scan_btn.setEnabled(True)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.stop_active_jobs()
+        if self._place_worker and self._place_worker.isRunning():
+            self._place_worker.wait(2000)
+        if self._backend is not None:
+            self._backend.close()
+        super().closeEvent(event)

@@ -1,0 +1,62 @@
+# ClusterMap
+
+**ClusterMap** is an interactive Windows NTFS disk cluster visualizer, drag-and-drop file placement tool, and transparent defragmentation engine built with Python and PySide6.
+
+Instead of treating defragmentation as an opaque black box, ClusterMap projects every cluster on your volume into a color-coded 2D sector grid, exposes exact file extents and Win32 lock diagnostics, and lets you drag files or entire file groups directly onto specific platter rows and regions with a live sequential read-speed estimator.
+
+## Features
+
+- **2D Cluster & Sector Map**: Visualizes free space, MFT/system regions, locked files, fragmented files, and extension-based file groups (`Executables`, `Games & Archives`, `Video & Media`, `Images & Design`, `Documents & Code`).
+- **Direct Drag-and-Drop Placement**: Drag files from the table, entire groups from the legend, or blocks directly on the map to any target row and column.
+  - **Evacuate & Place**: Automatically relocates movable files out of the target window while safely skipping locked or system files.
+  - **Nearest Free Gap**: Places files into the closest contiguous free run without disturbing neighboring files.
+- **CAV Read-Speed Estimator & Benchmark**: Estimates outer-to-inner platter sequential throughput (MB/s), seek penalties, and read duration live during drag-over, paired with an unbuffered (`FILE_FLAG_NO_BUFFERING`) real read-speed benchmark.
+- **Transparent Defragmentation**: Defragments selected files or all fragmented files with live source/target LCN telemetry, MB/s, ETA, pause/resume/stop controls, and explicit Win32 error reporting for locked/unmovable files.
+- **Live Bitmap Watcher**: Polls the NTFS volume bitmap to highlight external cluster allocations and frees in real time (for example, while Windows Defrag runs).
+- **Safe Simulation Mode**: Includes a deterministic `SIM:` HDD backend for testing and exploration without Administrator privileges or modifying real disks.
+
+## Technical Safety
+
+ClusterMap **never performs raw disk sector writes**. All volume queries and file relocations use official Windows NTFS `DeviceIoControl` FSCTLs via `kernel32.dll`:
+
+- `FSCTL_GET_NTFS_VOLUME_DATA`
+- `FSCTL_GET_VOLUME_BITMAP`
+- `FSCTL_GET_RETRIEVAL_POINTERS`
+- `FSCTL_MOVE_FILE`
+
+## Requirements
+
+- Windows 10 / 11 (x64)
+- Python 3.12 or 3.13
+- [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`
+
+## Quickstart
+
+```powershell
+git clone https://github.com/Eyokurt/ClusterMap.git
+cd ClusterMap
+uv venv --python 3.12
+uv pip install -e ".[dev]"
+```
+
+Run in Simulation Mode (no Administrator privileges required):
+
+```powershell
+.\run.bat
+```
+
+Run with UAC Administrator elevation (required for scanning and moving files on real NTFS drives):
+
+```powershell
+.\run_as_admin.bat
+```
+
+Run the automated test suite:
+
+```powershell
+uv run pytest -v
+```
+
+## License
+
+MIT License. See [LICENSE](LICENSE).

@@ -1,0 +1,313 @@
+"""Core domain models for ClusterMap."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import PureWindowsPath
+
+
+class FileGroup(str, Enum):
+    """Logical and physical classification of disk clusters and files."""
+
+    FREE = "FREE"
+    SYSTEM_MFT = "SYSTEM_MFT"
+    LOCKED_UNMOVABLE = "LOCKED_UNMOVABLE"
+    FRAGMENTED = "FRAGMENTED"
+    EXECUTABLE = "EXECUTABLE"
+    GAME_ARCHIVE = "GAME_ARCHIVE"
+    VIDEO_MEDIA = "VIDEO_MEDIA"
+    IMAGE_DESIGN = "IMAGE_DESIGN"
+    DOCUMENT_CODE = "DOCUMENT_CODE"
+    OTHER = "OTHER"
+
+
+@dataclass(frozen=True)
+class GroupMeta:
+    """Display metadata and map rendering priority for a FileGroup."""
+
+    label_tr: str
+    rgb: tuple[int, int, int]
+    hex_color: str
+    priority: int
+
+
+GROUP_META: dict[FileGroup, GroupMeta] = {
+    FileGroup.FREE: GroupMeta("Boş Alan", (21, 27, 36), "#151b24", 0),
+    FileGroup.OTHER: GroupMeta("Diğer Dolu", (71, 85, 105), "#475569", 1),
+    FileGroup.DOCUMENT_CODE: GroupMeta("Belge & Kod", (234, 179, 8), "#eab308", 2),
+    FileGroup.IMAGE_DESIGN: GroupMeta("Görsel & Tasarım", (236, 72, 153), "#ec4899", 3),
+    FileGroup.VIDEO_MEDIA: GroupMeta("Video & Medya", (16, 185, 129), "#10b981", 4),
+    FileGroup.GAME_ARCHIVE: GroupMeta("Oyun & Arşiv", (168, 85, 247), "#a855f7", 5),
+    FileGroup.EXECUTABLE: GroupMeta("Uygulama & EXE", (56, 189, 248), "#38bdf8", 6),
+    FileGroup.FRAGMENTED: GroupMeta("Parçalı / Sorunlu", (249, 115, 22), "#f97316", 7),
+    FileGroup.SYSTEM_MFT: GroupMeta("Sistem & MFT", (148, 163, 184), "#94a3b8", 8),
+    FileGroup.LOCKED_UNMOVABLE: GroupMeta("Kilitli / Taşınamaz", (225, 29, 72), "#e11d48", 9),
+}
+
+DISPLAY_GROUPS: list[FileGroup] = [
+    FileGroup.EXECUTABLE,
+    FileGroup.GAME_ARCHIVE,
+    FileGroup.VIDEO_MEDIA,
+    FileGroup.IMAGE_DESIGN,
+    FileGroup.DOCUMENT_CODE,
+    FileGroup.FRAGMENTED,
+    FileGroup.SYSTEM_MFT,
+    FileGroup.LOCKED_UNMOVABLE,
+    FileGroup.OTHER,
+    FileGroup.FREE,
+]
+
+_EXT_MAP: dict[str, FileGroup] = {
+    # Executables & system binaries
+    ".exe": FileGroup.EXECUTABLE,
+    ".dll": FileGroup.EXECUTABLE,
+    ".sys": FileGroup.EXECUTABLE,
+    ".msi": FileGroup.EXECUTABLE,
+    ".ocx": FileGroup.EXECUTABLE,
+    ".drv": FileGroup.EXECUTABLE,
+    # Games & large archives
+    ".iso": FileGroup.GAME_ARCHIVE,
+    ".pak": FileGroup.GAME_ARCHIVE,
+    ".vpk": FileGroup.GAME_ARCHIVE,
+    ".zip": FileGroup.GAME_ARCHIVE,
+    ".7z": FileGroup.GAME_ARCHIVE,
+    ".rar": FileGroup.GAME_ARCHIVE,
+    ".bin": FileGroup.GAME_ARCHIVE,
+    ".wad": FileGroup.GAME_ARCHIVE,
+    ".tar": FileGroup.GAME_ARCHIVE,
+    ".gz": FileGroup.GAME_ARCHIVE,
+    ".cab": FileGroup.GAME_ARCHIVE,
+    # Video & audio media
+    ".mp4": FileGroup.VIDEO_MEDIA,
+    ".mkv": FileGroup.VIDEO_MEDIA,
+    ".avi": FileGroup.VIDEO_MEDIA,
+    ".mov": FileGroup.VIDEO_MEDIA,
+    ".webm": FileGroup.VIDEO_MEDIA,
+    ".wmv": FileGroup.VIDEO_MEDIA,
+    ".flac": FileGroup.VIDEO_MEDIA,
+    ".mp3": FileGroup.VIDEO_MEDIA,
+    ".wav": FileGroup.VIDEO_MEDIA,
+    ".aac": FileGroup.VIDEO_MEDIA,
+    # Images & design
+    ".png": FileGroup.IMAGE_DESIGN,
+    ".jpg": FileGroup.IMAGE_DESIGN,
+    ".jpeg": FileGroup.IMAGE_DESIGN,
+    ".webp": FileGroup.IMAGE_DESIGN,
+    ".psd": FileGroup.IMAGE_DESIGN,
+    ".raw": FileGroup.IMAGE_DESIGN,
+    ".cr2": FileGroup.IMAGE_DESIGN,
+    ".svg": FileGroup.IMAGE_DESIGN,
+    ".blend": FileGroup.IMAGE_DESIGN,
+    ".tiff": FileGroup.IMAGE_DESIGN,
+    # Documents & source code
+    ".pdf": FileGroup.DOCUMENT_CODE,
+    ".docx": FileGroup.DOCUMENT_CODE,
+    ".doc": FileGroup.DOCUMENT_CODE,
+    ".xlsx": FileGroup.DOCUMENT_CODE,
+    ".pptx": FileGroup.DOCUMENT_CODE,
+    ".py": FileGroup.DOCUMENT_CODE,
+    ".ts": FileGroup.DOCUMENT_CODE,
+    ".tsx": FileGroup.DOCUMENT_CODE,
+    ".js": FileGroup.DOCUMENT_CODE,
+    ".cpp": FileGroup.DOCUMENT_CODE,
+    ".c": FileGroup.DOCUMENT_CODE,
+    ".h": FileGroup.DOCUMENT_CODE,
+    ".cs": FileGroup.DOCUMENT_CODE,
+    ".json": FileGroup.DOCUMENT_CODE,
+    ".md": FileGroup.DOCUMENT_CODE,
+    ".txt": FileGroup.DOCUMENT_CODE,
+    ".xml": FileGroup.DOCUMENT_CODE,
+    ".csv": FileGroup.DOCUMENT_CODE,
+}
+
+_SYSTEM_NAMES = {
+    "$mft",
+    "$mftmirr",
+    "$logfile",
+    "$volume",
+    "$bitmap",
+    "$boot",
+    "$badclus",
+    "pagefile.sys",
+    "hiberfil.sys",
+    "swapfile.sys",
+}
+
+
+def classify_file(path: str, is_system: bool = False, is_locked: bool = False) -> FileGroup:
+    """Classify a file into a FileGroup based on path, system flags, and extension."""
+    lower = path.lower()
+    name = PureWindowsPath(lower).name
+    if name in _SYSTEM_NAMES or "\\$extend" in lower or "\\system volume information\\" in lower:
+        return FileGroup.SYSTEM_MFT
+    if is_system:
+        return FileGroup.SYSTEM_MFT
+    if is_locked:
+        return FileGroup.LOCKED_UNMOVABLE
+    ext = PureWindowsPath(lower).suffix
+    return _EXT_MAP.get(ext, FileGroup.OTHER)
+
+
+@dataclass(slots=True)
+class Extent:
+    """Contiguous run of clusters belonging to a file."""
+
+    vcn: int
+    lcn: int
+    length: int
+
+
+@dataclass(slots=True)
+class FileEntry:
+    """Tracked file on an NTFS or simulated volume."""
+
+    file_id: int
+    path: str
+    name: str
+    size_bytes: int
+    cluster_count: int
+    extents: list[Extent]
+    group: FileGroup
+    is_locked: bool = False
+    is_system: bool = False
+    lock_reason: str = ""
+
+    @property
+    def fragment_count(self) -> int:
+        return len(self.extents)
+
+    @property
+    def is_fragmented(self) -> bool:
+        return len(self.extents) > 1
+
+    @property
+    def start_lcn(self) -> int:
+        return self.extents[0].lcn if self.extents else -1
+
+    @property
+    def end_lcn(self) -> int:
+        if not self.extents:
+            return -1
+        last = self.extents[-1]
+        return last.lcn + last.length
+
+    @property
+    def effective_map_group(self) -> FileGroup:
+        """Group used for map visualization (highlights locked/fragmented status)."""
+        if self.is_locked:
+            return FileGroup.LOCKED_UNMOVABLE
+        if self.is_system:
+            return FileGroup.SYSTEM_MFT
+        if self.is_fragmented:
+            return FileGroup.FRAGMENTED
+        return self.group
+
+
+@dataclass(frozen=True, slots=True)
+class DriveSummary:
+    """Lightweight drive descriptor for the drive selector."""
+
+    drive_letter: str
+    label: str
+    filesystem: str
+    total_bytes: int
+    free_bytes: int
+    is_ssd: bool
+    is_simulated: bool = False
+
+
+@dataclass(slots=True)
+class VolumeInfo:
+    """Detailed volume geometry and NTFS metadata."""
+
+    drive_letter: str
+    label: str
+    filesystem: str
+    total_bytes: int
+    free_bytes: int
+    bytes_per_cluster: int
+    total_clusters: int
+    mft_start_lcn: int = 0
+    mft_zone_start: int = 0
+    mft_zone_end: int = 0
+    is_ssd: bool = False
+    is_simulated: bool = False
+    rpm_estimate: int = 7200
+
+
+@dataclass(slots=True)
+class ProblematicFile:
+    """File that failed scanning, reading, or relocation with an explicit reason."""
+
+    path: str
+    size_bytes: int
+    fragments: int
+    win32_error: int
+    reason_code: str
+    reason_detail: str
+    lcn_start: int = -1
+
+
+@dataclass(slots=True)
+class PlacementSpeedEstimate:
+    """Before/after sequential read speed estimate for a placement target."""
+
+    label: str
+    file_count: int
+    total_bytes: int
+    target_row: int
+    target_col: int
+    target_lcn: int
+    zone_percent: float
+    zone_name: str
+    prev_avg_zone_percent: float
+    estimated_mb_s: float
+    prev_estimated_mb_s: float
+    delta_percent: float
+    prev_fragments: int
+    new_fragments: int
+    estimated_read_seconds: float
+    prev_read_seconds: float
+    measured_mb_s: float | None = None
+    speed_curve_points: list[tuple[float, float]] = field(default_factory=list)
+    is_preview: bool = False
+
+
+class MoveMode(str, Enum):
+    """Strategy when dropping files onto an occupied disk region."""
+
+    EVACUATE_AND_PLACE = "EVACUATE_AND_PLACE"
+    NEAREST_FREE_GAP = "NEAREST_FREE_GAP"
+
+
+@dataclass(slots=True)
+class MoveOperationReport:
+    """Result summary of a drag-and-drop placement operation."""
+
+    placed_files: list[FileEntry] = field(default_factory=list)
+    evacuated_files: list[FileEntry] = field(default_factory=list)
+    errors: list[ProblematicFile] = field(default_factory=list)
+    actual_start_lcn: int = 0
+    actual_row: int = 0
+    actual_col: int = 0
+    speed_estimate: PlacementSpeedEstimate | None = None
+    elapsed_seconds: float = 0.0
+
+
+@dataclass(slots=True)
+class DefragProgress:
+    """Live telemetry snapshot emitted during defragmentation."""
+
+    total_files: int
+    processed_files: int
+    moved_files: int
+    failed_files: int
+    bytes_moved: int
+    total_bytes_to_move: int
+    current_file: str
+    source_lcn: int
+    target_lcn: int
+    speed_mb_s: float
+    eta_seconds: float
+    is_paused: bool = False

@@ -1,0 +1,520 @@
+"""Windows NTFS FSCTL and storage query wrappers via ctypes."""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import struct
+import time
+
+from clustermap.models import DriveSummary, Extent
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+GENERIC_READ = 0x80000000
+FILE_READ_ATTRIBUTES = 0x0080
+SYNCHRONIZE = 0x00100000
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
+FILE_SHARE_DELETE = 0x00000004
+OPEN_EXISTING = 3
+FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+FILE_FLAG_NO_BUFFERING = 0x20000000
+FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000
+
+MEM_COMMIT = 0x1000
+MEM_RESERVE = 0x2000
+MEM_RELEASE = 0x8000
+PAGE_READWRITE = 0x04
+
+DRIVE_REMOVABLE = 2
+DRIVE_FIXED = 3
+
+ERROR_MORE_DATA = 234
+
+FSCTL_GET_NTFS_VOLUME_DATA = 0x00090064
+FSCTL_GET_VOLUME_BITMAP = 0x0009006F
+FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073
+FSCTL_MOVE_FILE = 0x00090074
+IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400
+
+
+class NTFS_VOLUME_DATA_BUFFER(ctypes.Structure):
+    """Exact 96-byte layout of Windows NTFS_VOLUME_DATA_BUFFER."""
+
+    _fields_ = [
+        ("VolumeSerialNumber", ctypes.c_int64),
+        ("NumberSectors", ctypes.c_int64),
+        ("TotalClusters", ctypes.c_int64),
+        ("FreeClusters", ctypes.c_int64),
+        ("TotalReserved", ctypes.c_int64),
+        ("BytesPerSector", wintypes.DWORD),
+        ("BytesPerCluster", wintypes.DWORD),
+        ("BytesPerFileRecordSegment", wintypes.DWORD),
+        ("ClustersPerFileRecordSegment", wintypes.DWORD),
+        ("MftValidDataLength", ctypes.c_int64),
+        ("MftStartLcn", ctypes.c_int64),
+        ("Mft2StartLcn", ctypes.c_int64),
+        ("MftZoneStart", ctypes.c_int64),
+        ("MftZoneEnd", ctypes.c_int64),
+    ]
+
+
+class STARTING_VCN_INPUT_BUFFER(ctypes.Structure):
+    _fields_ = [("StartingVcn", ctypes.c_int64)]
+
+
+class STARTING_LCN_INPUT_BUFFER(ctypes.Structure):
+    _fields_ = [("StartingLcn", ctypes.c_int64)]
+
+
+class RETRIEVAL_POINTERS_HEADER(ctypes.Structure):
+    """Header of RETRIEVAL_POINTERS_BUFFER (16 bytes on x64 due to 8-byte alignment)."""
+
+    _fields_ = [
+        ("ExtentCount", wintypes.DWORD),
+        ("StartingVcn", ctypes.c_int64),
+    ]
+
+
+class MOVE_FILE_DATA(ctypes.Structure):
+    """Exact 32-byte x64 layout of Windows MOVE_FILE_DATA."""
+
+    _fields_ = [
+        ("FileHandle", wintypes.HANDLE),
+        ("StartingVcn", ctypes.c_int64),
+        ("StartingLcn", ctypes.c_int64),
+        ("ClusterCount", wintypes.DWORD),
+    ]
+
+
+class STORAGE_PROPERTY_QUERY(ctypes.Structure):
+    _fields_ = [
+        ("PropertyId", wintypes.DWORD),
+        ("QueryType", wintypes.DWORD),
+        ("AdditionalParameters", ctypes.c_byte * 1),
+    ]
+
+
+class DEVICE_SEEK_PENALTY_DESCRIPTOR(ctypes.Structure):
+    _fields_ = [
+        ("Version", wintypes.DWORD),
+        ("Size", wintypes.DWORD),
+        ("IncursSeekPenalty", ctypes.c_ubyte),
+    ]
+
+
+# Configure kernel32 / shell32 function signatures for 64-bit safety
+kernel32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.HANDLE,
+]
+kernel32.CreateFileW.restype = wintypes.HANDLE
+
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+kernel32.DeviceIoControl.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+    ctypes.c_void_p,
+]
+kernel32.DeviceIoControl.restype = wintypes.BOOL
+
+kernel32.ReadFile.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+    ctypes.c_void_p,
+]
+kernel32.ReadFile.restype = wintypes.BOOL
+
+kernel32.VirtualAlloc.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    wintypes.DWORD,
+    wintypes.DWORD,
+]
+kernel32.VirtualAlloc.restype = ctypes.c_void_p
+
+kernel32.VirtualFree.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    wintypes.DWORD,
+]
+kernel32.VirtualFree.restype = wintypes.BOOL
+
+shell32.IsUserAnAdmin.argtypes = []
+shell32.IsUserAnAdmin.restype = wintypes.BOOL
+
+
+_WIN32_ERROR_TR: dict[int, tuple[str, str]] = {
+    2: ("DOSYA_BULUNAMADI", "Dosya artık mevcut değil veya taşınmış/silinmiş."),
+    3: ("YOL_BULUNAMADI", "Klasör yolu bulunamadı."),
+    5: ("ERISIM_REDDEDILDI", "Erişim reddedildi. Yönetici yetkisi gerekli veya dosya sistem tarafından korunuyor."),
+    21: ("SURUCU_HAZIR_DEGIL", "Sürücü hazır değil."),
+    32: ("DOSYA_KULLANIMDA", "Dosya başka bir işlem tarafından açık/kilitli (Sharing Violation)."),
+    33: ("BOLGE_KILITLI", "Dosyanın bir bölümü başka bir işlem tarafından kilitlenmiş (Lock Violation)."),
+    87: ("GECERSIZ_PARAMETRE", "Geçersiz cluster veya VCN/LCN parametresi (hedef sınır dışı olabilir)."),
+    112: ("YETERSIZ_BOS_ALAN", "Hedef bölgede yeterli bitişik boş alan yok."),
+    122: ("TAMPON_YETERSIZ", "Veri tamponu yetersiz kaldı."),
+    183: ("HEDEF_DOLU", "Hedef LCN aralığında başka bir dosya veya sistem verisi var."),
+    234: ("DEVAM_VERISI", "Ek extent verisi mevcut."),
+    1314: ("YETKI_EKSIK", "Gerekli ayrıcalık (SeManageVolumePrivilege / Yönetici) eksik."),
+}
+
+
+def describe_win32_error(code: int) -> tuple[str, str]:
+    """Return (short_code, Turkish explanation) for a Win32 error code."""
+    if code in _WIN32_ERROR_TR:
+        return _WIN32_ERROR_TR[code]
+    return (f"WIN32_{code}", f"Windows API hatası (Kod: {code}).")
+
+
+def is_admin() -> bool:
+    """Return True if current process has elevated Administrator privileges."""
+    try:
+        return bool(shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _detect_is_ssd(drive_letter: str) -> bool:
+    """Query StorageDeviceSeekPenaltyProperty to detect SSD vs spinning HDD."""
+    letter = drive_letter.rstrip(":\\")
+    vol_path = f"\\\\.\\{letter}:"
+    handle = kernel32.CreateFileW(
+        vol_path,
+        0,  # FILE_READ_ATTRIBUTES/metadata query only, often works without full read
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        OPEN_EXISTING,
+        0,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        return False
+    try:
+        query = STORAGE_PROPERTY_QUERY()
+        query.PropertyId = 7  # StorageDeviceSeekPenaltyProperty
+        query.QueryType = 0   # PropertyStandardQuery
+        desc = DEVICE_SEEK_PENALTY_DESCRIPTOR()
+        returned = wintypes.DWORD(0)
+        ok = kernel32.DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            ctypes.byref(query),
+            ctypes.sizeof(query),
+            ctypes.byref(desc),
+            ctypes.sizeof(desc),
+            ctypes.byref(returned),
+            None,
+        )
+        if not ok:
+            return False
+        # IncursSeekPenalty == 0 => SSD (no mechanical seek penalty)
+        return desc.IncursSeekPenalty == 0
+    except Exception:
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def list_real_drives() -> list[DriveSummary]:
+    """Enumerate local fixed and removable Windows volumes safely."""
+    buf = ctypes.create_unicode_buffer(512)
+    length = kernel32.GetLogicalDriveStringsW(len(buf), buf)
+    if length == 0:
+        return []
+
+    raw = buf[:length]
+    drives: list[DriveSummary] = []
+    for root in raw.split("\x00"):
+        if not root:
+            continue
+        dtype = kernel32.GetDriveTypeW(root)
+        if dtype not in (DRIVE_FIXED, DRIVE_REMOVABLE):
+            continue
+
+        vol_name = ctypes.create_unicode_buffer(261)
+        fs_name = ctypes.create_unicode_buffer(64)
+        ok_info = kernel32.GetVolumeInformationW(
+            root, vol_name, len(vol_name), None, None, None, fs_name, len(fs_name)
+        )
+        label = vol_name.value if ok_info else ""
+        fs = fs_name.value if ok_info else "Bilinmiyor"
+
+        avail = ctypes.c_uint64(0)
+        total = ctypes.c_uint64(0)
+        free = ctypes.c_uint64(0)
+        ok_space = kernel32.GetDiskFreeSpaceExW(
+            root, ctypes.byref(avail), ctypes.byref(total), ctypes.byref(free)
+        )
+        if not ok_space:
+            continue
+
+        letter = root[:2]
+        drives.append(
+            DriveSummary(
+                drive_letter=letter,
+                label=label or "Yerel Disk",
+                filesystem=fs,
+                total_bytes=int(total.value),
+                free_bytes=int(free.value),
+                is_ssd=_detect_is_ssd(letter),
+                is_simulated=False,
+            )
+        )
+    return drives
+
+
+def open_volume(drive_letter: str) -> int:
+    r"""Open a raw volume handle (\\.\X:) for FSCTL queries and moves."""
+    letter = drive_letter.rstrip(":\\")
+    path = f"\\\\.\\{letter}:"
+    handle = kernel32.CreateFileW(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        OPEN_EXISTING,
+        0,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        err = ctypes.get_last_error()
+        code_str, detail = describe_win32_error(err)
+        raise OSError(err, f"{path} açılamadı ({code_str}): {detail}")
+    return int(handle)
+
+
+def close_handle(handle: int | None) -> None:
+    """Safely close a Win32 HANDLE."""
+    if handle is not None and handle != INVALID_HANDLE_VALUE and handle != 0:
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+
+
+def get_ntfs_volume_data(vol_handle: int) -> dict[str, int]:
+    """Query FSCTL_GET_NTFS_VOLUME_DATA for exact cluster geometry and MFT bounds."""
+    out = NTFS_VOLUME_DATA_BUFFER()
+    returned = wintypes.DWORD(0)
+    ok = kernel32.DeviceIoControl(
+        wintypes.HANDLE(vol_handle),
+        FSCTL_GET_NTFS_VOLUME_DATA,
+        None,
+        0,
+        ctypes.byref(out),
+        ctypes.sizeof(out),
+        ctypes.byref(returned),
+        None,
+    )
+    if not ok:
+        err = ctypes.get_last_error()
+        code_str, detail = describe_win32_error(err)
+        raise OSError(err, f"NTFS hacim verisi okunamadı ({code_str}): {detail}")
+
+    return {
+        "total_clusters": int(out.TotalClusters),
+        "free_clusters": int(out.FreeClusters),
+        "bytes_per_sector": int(out.BytesPerSector),
+        "bytes_per_cluster": int(out.BytesPerCluster),
+        "mft_start_lcn": int(out.MftStartLcn),
+        "mft_zone_start": int(out.MftZoneStart),
+        "mft_zone_end": int(out.MftZoneEnd),
+    }
+
+
+def get_volume_bitmap(vol_handle: int, total_clusters_hint: int) -> tuple[int, int, bytes]:
+    """Query FSCTL_GET_VOLUME_BITMAP and return (start_lcn, bitmap_size_bits, raw_bytes)."""
+    inp = STARTING_LCN_INPUT_BUFFER(StartingLcn=0)
+    byte_len = max(1024, (total_clusters_hint // 8) + 256)
+    buf_size = 16 + byte_len
+    out_buf = (ctypes.c_ubyte * buf_size)()
+    returned = wintypes.DWORD(0)
+
+    ok = kernel32.DeviceIoControl(
+        wintypes.HANDLE(vol_handle),
+        FSCTL_GET_VOLUME_BITMAP,
+        ctypes.byref(inp),
+        ctypes.sizeof(inp),
+        out_buf,
+        buf_size,
+        ctypes.byref(returned),
+        None,
+    )
+    err = ctypes.get_last_error()
+    if not ok and err != ERROR_MORE_DATA:
+        code_str, detail = describe_win32_error(err)
+        raise OSError(err, f"Volume bitmap okunamadı ({code_str}): {detail}")
+
+    raw_header = bytes(out_buf[:16])
+    start_lcn, bitmap_size = struct.unpack("<qq", raw_header)
+    payload_len = min(len(out_buf) - 16, (bitmap_size + 7) // 8)
+    bitmap_bytes = bytes(out_buf[16 : 16 + payload_len])
+    return (start_lcn, bitmap_size, bitmap_bytes)
+
+
+def get_file_extents(file_path: str) -> tuple[list[Extent], int | None]:
+    """Query FSCTL_GET_RETRIEVAL_POINTERS for a file's physical cluster extents.
+
+    Returns (extents, win32_error_or_none).
+    """
+    handle = kernel32.CreateFileW(
+        file_path,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        return ([], ctypes.get_last_error())
+
+    extents: list[Extent] = []
+    try:
+        vcn = 0
+        buf_size = 4096
+        out_buf = (ctypes.c_ubyte * buf_size)()
+        while True:
+            inp = STARTING_VCN_INPUT_BUFFER(StartingVcn=vcn)
+            returned = wintypes.DWORD(0)
+            ok = kernel32.DeviceIoControl(
+                handle,
+                FSCTL_GET_RETRIEVAL_POINTERS,
+                ctypes.byref(inp),
+                ctypes.sizeof(inp),
+                out_buf,
+                buf_size,
+                ctypes.byref(returned),
+                None,
+            )
+            err = ctypes.get_last_error()
+            if not ok and err != ERROR_MORE_DATA:
+                # Error 38 (HANDLE_EOF) means empty/resident small file in MFT
+                if err == 38:
+                    return ([], None)
+                return (extents, err)
+
+            raw = bytes(out_buf[: returned.value])
+            if len(raw) < 16:
+                break
+            extent_count, _padding, starting_vcn = struct.unpack("<IIq", raw[:16])
+            cur_vcn = starting_vcn
+            offset = 16
+            for _ in range(extent_count):
+                if offset + 16 > len(raw):
+                    break
+                next_vcn, lcn = struct.unpack("<qq", raw[offset : offset + 16])
+                offset += 16
+                length = next_vcn - cur_vcn
+                if lcn >= 0 and length > 0:
+                    extents.append(Extent(vcn=cur_vcn, lcn=lcn, length=length))
+                cur_vcn = next_vcn
+
+            if ok or extent_count == 0:
+                break
+            vcn = cur_vcn
+
+        return (extents, None)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def move_file_extents(
+    vol_handle: int,
+    file_path: str,
+    starting_vcn: int,
+    target_lcn: int,
+    cluster_count: int,
+) -> tuple[bool, int]:
+    """Move file clusters via official NTFS FSCTL_MOVE_FILE.
+
+    Returns (success, win32_error_code).
+    """
+    file_handle = kernel32.CreateFileW(
+        file_path,
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        None,
+    )
+    if file_handle == INVALID_HANDLE_VALUE or file_handle is None:
+        return (False, ctypes.get_last_error())
+
+    try:
+        move_data = MOVE_FILE_DATA(
+            FileHandle=file_handle,
+            StartingVcn=starting_vcn,
+            StartingLcn=target_lcn,
+            ClusterCount=cluster_count,
+        )
+        returned = wintypes.DWORD(0)
+        ok = kernel32.DeviceIoControl(
+            wintypes.HANDLE(vol_handle),
+            FSCTL_MOVE_FILE,
+            ctypes.byref(move_data),
+            ctypes.sizeof(move_data),
+            None,
+            0,
+            ctypes.byref(returned),
+            None,
+        )
+        if not ok:
+            return (False, ctypes.get_last_error())
+        return (True, 0)
+    finally:
+        kernel32.CloseHandle(file_handle)
+
+
+def measure_file_read_speed_mb_s(file_path: str, max_bytes: int = 16 * 1024 * 1024) -> float | None:
+    """Measure unbuffered sequential read speed (MB/s) bypassing OS page cache."""
+    chunk_size = 512 * 1024  # 512 KB (multiple of 4KB/512B sector size)
+    handle = kernel32.CreateFileW(
+        file_path,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        return None
+
+    mem = kernel32.VirtualAlloc(None, chunk_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+    if not mem:
+        kernel32.CloseHandle(handle)
+        return None
+
+    try:
+        total_read = 0
+        bytes_read = wintypes.DWORD(0)
+        start = time.perf_counter()
+        while total_read < max_bytes:
+            ok = kernel32.ReadFile(handle, mem, chunk_size, ctypes.byref(bytes_read), None)
+            if not ok or bytes_read.value == 0:
+                break
+            total_read += bytes_read.value
+        elapsed = time.perf_counter() - start
+        if total_read <= 0 or elapsed <= 0:
+            return None
+        return (total_read / (1024 * 1024)) / elapsed
+    finally:
+        kernel32.VirtualFree(mem, 0, MEM_RELEASE)
+        kernel32.CloseHandle(handle)

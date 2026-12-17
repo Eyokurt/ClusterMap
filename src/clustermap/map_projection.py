@@ -1,0 +1,189 @@
+"""Fast NumPy projection from cluster bitmaps & file extents onto a 2D sector grid."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+
+import numpy as np
+
+from clustermap.models import FileEntry, FileGroup, GROUP_META
+
+
+@dataclass
+class DiskMapGrid:
+    """Projects volume clusters onto a (rows x cols) RGBA grid with instant cell lookup."""
+
+    total_clusters: int
+    cols: int = 128
+    target_cells: int = 16_384
+    rows: int = field(init=False)
+    clusters_per_cell: int = field(init=False)
+    cell_occupancy: np.ndarray = field(init=False)
+    cell_group: np.ndarray = field(init=False)
+    cell_file_id: np.ndarray = field(init=False)
+    cell_to_files: dict[int, list[FileEntry]] = field(default_factory=dict, init=False)
+    file_by_id: dict[int, FileEntry] = field(default_factory=dict, init=False)
+
+    def __post_init__(self) -> None:
+        self._recompute_geometry()
+
+    def _recompute_geometry(self) -> None:
+        self.cols = max(32, self.cols)
+        if self.total_clusters <= 0:
+            self.rows = 64
+            self.clusters_per_cell = 1
+        else:
+            desired_rows = max(32, min(256, math.ceil(self.target_cells / self.cols)))
+            self.clusters_per_cell = max(
+                1, math.ceil(self.total_clusters / (self.cols * desired_rows))
+            )
+            self.rows = max(
+                1, math.ceil(self.total_clusters / (self.cols * self.clusters_per_cell))
+            )
+        n_cells = self.rows * self.cols
+        self.cell_occupancy = np.zeros(n_cells, dtype=np.float32)
+        self.cell_group = np.zeros(n_cells, dtype=np.uint8)
+        self.cell_file_id = np.full(n_cells, -1, dtype=np.int32)
+        self.cell_to_files.clear()
+
+    def reconfigure(self, total_clusters: int, cols: int) -> None:
+        self.total_clusters = total_clusters
+        self.cols = cols
+        self._recompute_geometry()
+
+    @property
+    def total_cells(self) -> int:
+        return self.rows * self.cols
+
+    def lcn_to_cell(self, lcn: int) -> int:
+        if lcn < 0:
+            return 0
+        cell = lcn // self.clusters_per_cell
+        return min(self.total_cells - 1, max(0, cell))
+
+    def lcn_to_row_col(self, lcn: int) -> tuple[int, int]:
+        cell = self.lcn_to_cell(lcn)
+        return (cell // self.cols, cell % self.cols)
+
+    def row_col_to_lcn_range(self, row: int, col: int) -> tuple[int, int]:
+        row = max(0, min(self.rows - 1, row))
+        col = max(0, min(self.cols - 1, col))
+        cell = row * self.cols + col
+        start = min(self.total_clusters - 1, cell * self.clusters_per_cell)
+        end = min(self.total_clusters, (cell + 1) * self.clusters_per_cell)
+        return (max(0, start), max(0, end))
+
+    def update_from_bitmap(self, bitmap_bytes: bytes) -> None:
+        """Project raw NTFS volume bitmap bytes onto cell_occupancy [0.0..1.0]."""
+        if not bitmap_bytes or self.total_clusters <= 0:
+            return
+        raw = np.frombuffer(bitmap_bytes, dtype=np.uint8)
+        bits = np.unpackbits(raw, bitorder="little")[: self.total_clusters]
+        needed = self.total_cells * self.clusters_per_cell
+        if len(bits) < needed:
+            padded = np.zeros(needed, dtype=np.uint8)
+            padded[: len(bits)] = bits
+            bits = padded
+        else:
+            bits = bits[:needed]
+        reshaped = bits.reshape((self.total_cells, self.clusters_per_cell))
+        self.cell_occupancy = reshaped.mean(axis=1, dtype=np.float32)
+
+    def project_files(self, files: list[FileEntry]) -> None:
+        """Project all file extents onto the 2D grid using priority ordering."""
+        n_cells = self.total_cells
+        self.cell_group.fill(0)
+        self.cell_file_id.fill(-1)
+        self.cell_to_files.clear()
+        self.file_by_id = {f.file_id: f for f in files}
+
+        group_list = list(FileGroup)
+        group_to_idx = {g: i for i, g in enumerate(group_list)}
+        cell_priority = np.zeros(n_cells, dtype=np.int16)
+
+        for f in files:
+            eff_group = f.effective_map_group
+            g_idx = group_to_idx[eff_group]
+            prio = GROUP_META[eff_group].priority
+            for ext in f.extents:
+                if ext.length <= 0 or ext.lcn < 0:
+                    continue
+                c_start = self.lcn_to_cell(ext.lcn)
+                c_end = self.lcn_to_cell(ext.lcn + ext.length - 1)
+                for c in range(c_start, c_end + 1):
+                    lst = self.cell_to_files.setdefault(c, [])
+                    if not lst or lst[-1].file_id != f.file_id:
+                        lst.append(f)
+                    if prio >= cell_priority[c]:
+                        cell_priority[c] = prio
+                        self.cell_group[c] = g_idx
+                        self.cell_file_id[c] = f.file_id
+
+    def files_at_row_col(self, row: int, col: int) -> list[FileEntry]:
+        cell = max(0, min(self.total_cells - 1, row * self.cols + col))
+        return list(self.cell_to_files.get(cell, []))
+
+    def files_in_row(self, row: int) -> list[FileEntry]:
+        row = max(0, min(self.rows - 1, row))
+        seen: set[int] = set()
+        result: list[FileEntry] = []
+        base = row * self.cols
+        for c in range(base, base + self.cols):
+            for f in self.cell_to_files.get(c, ()):
+                if f.file_id not in seen:
+                    seen.add(f.file_id)
+                    result.append(f)
+        return result
+
+    def render_rgba(
+        self,
+        focused_group: FileGroup | None = None,
+        watcher_added_cells: dict[int, float] | None = None,
+        watcher_freed_cells: dict[int, float] | None = None,
+    ) -> np.ndarray:
+        """Render (rows, cols, 4) uint8 RGBA image for fast Qt QImage display."""
+        group_list = list(FileGroup)
+        lut = np.zeros((len(group_list), 4), dtype=np.uint8)
+        for idx, grp in enumerate(group_list):
+            r, g, b = GROUP_META[grp].rgb
+            lut[idx] = [r, g, b, 255]
+
+        # Base colors from mapped file groups
+        img = lut[self.cell_group].copy()
+
+        # Where bitmap reports occupied clusters but no file extent was mapped yet, show OTHER
+        unmapped_used = (self.cell_group == 0) & (self.cell_occupancy > 0.02)
+        if np.any(unmapped_used):
+            r, g, b = GROUP_META[FileGroup.OTHER].rgb
+            img[unmapped_used] = [r, g, b, 255]
+
+        # Modulate brightness slightly by occupancy for partially filled cells
+        partial = (self.cell_group != 0) & (self.cell_occupancy > 0.0) & (self.cell_occupancy < 0.85)
+        if np.any(partial):
+            factor = 0.55 + 0.45 * self.cell_occupancy[partial, None]
+            img[partial, :3] = np.clip(img[partial, :3].astype(np.float32) * factor, 0, 255).astype(np.uint8)
+
+        # Dim non-matching groups when a legend filter is active
+        if focused_group is not None and focused_group != FileGroup.FREE:
+            target_idx = group_list.index(focused_group)
+            non_match = (self.cell_group != target_idx) & (self.cell_group != 0)
+            img[non_match, :3] = (img[non_match, :3].astype(np.float32) * 0.25).astype(np.uint8)
+
+        # Live watcher activity pulse overlays
+        if watcher_added_cells:
+            for cell, alpha in watcher_added_cells.items():
+                if 0 <= cell < self.total_cells and alpha > 0:
+                    blend = min(1.0, alpha)
+                    img[cell, 0] = int(img[cell, 0] * (1 - blend) + 16 * blend)
+                    img[cell, 1] = int(img[cell, 1] * (1 - blend) + 235 * blend)
+                    img[cell, 2] = int(img[cell, 2] * (1 - blend) + 150 * blend)
+        if watcher_freed_cells:
+            for cell, alpha in watcher_freed_cells.items():
+                if 0 <= cell < self.total_cells and alpha > 0:
+                    blend = min(1.0, alpha)
+                    img[cell, 0] = int(img[cell, 0] * (1 - blend) + 56 * blend)
+                    img[cell, 1] = int(img[cell, 1] * (1 - blend) + 189 * blend)
+                    img[cell, 2] = int(img[cell, 2] * (1 - blend) + 248 * blend)
+
+        return img.reshape((self.rows, self.cols, 4))
