@@ -168,6 +168,13 @@ kernel32.VirtualFree.restype = wintypes.BOOL
 shell32.IsUserAnAdmin.argtypes = []
 shell32.IsUserAnAdmin.restype = wintypes.BOOL
 
+shell32.SHEmptyRecycleBinW.argtypes = [
+    wintypes.HWND,
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+]
+shell32.SHEmptyRecycleBinW.restype = ctypes.c_long
+
 
 _WIN32_ERROR_TR: dict[int, tuple[str, str]] = {
     2: ("DOSYA_BULUNAMADI", "Dosya artık mevcut değil veya taşınmış/silinmiş."),
@@ -198,6 +205,20 @@ def is_admin() -> bool:
         return bool(shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+def empty_recycle_bin(drive_letter: str) -> tuple[bool, int]:
+    """Empty the Windows Recycle Bin on `drive_letter` without confirmation/UI.
+
+    Returns (success, hresult). Treats already-empty (-2147418113 / 0x8000FFFF) as success.
+    """
+    letter = drive_letter.rstrip(":\\")
+    root_path = f"{letter}:\\"
+    flags = 0x00000007  # SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND
+    hr = int(shell32.SHEmptyRecycleBinW(None, root_path, flags))
+    if hr == 0 or hr == -2147418113:
+        return (True, 0)
+    return (False, hr)
 
 
 def _detect_is_ssd(drive_letter: str) -> bool:

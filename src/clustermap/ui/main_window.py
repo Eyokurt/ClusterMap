@@ -43,6 +43,7 @@ from clustermap.models import (
     PlacementSpeedEstimate,
     ProblematicFile,
     VolumeInfo,
+    is_recycle_bin_path,
 )
 from clustermap.speed_model import HddSpeedModel
 from clustermap.ui.bottom_tabs import BottomTabs
@@ -154,6 +155,13 @@ class MainWindow(QMainWindow):
         self._watch_btn.toggled.connect(self.toggle_live_watcher)
         tb.addWidget(self._watch_btn)
 
+        self._recycle_btn = QPushButton("Çöpü Temizle")
+        self._recycle_btn.setToolTip("Seçili sürücüdeki Windows Geri Dönüşüm Kutusunu ($RECYCLE.BIN) boşaltır")
+        self._recycle_btn.setIcon(make_icon("trash", TEXT_PRIMARY, 15))
+        self._recycle_btn.setEnabled(False)
+        self._recycle_btn.clicked.connect(self._on_empty_recycle_bin)
+        tb.addWidget(self._recycle_btn)
+
         tb.addSeparator()
 
         mode_lbl = QLabel("Bırakma Modu:")
@@ -193,7 +201,7 @@ class MainWindow(QMainWindow):
         self._elevate_btn.setToolTip("Gerçek NTFS sürücülerini taramak ve taşımak için Yönetici olarak yeniden başlat")
         self._elevate_btn.setIcon(make_icon("shield", WARNING, 14))
         self._elevate_btn.clicked.connect(self._relaunch_as_admin)
-        tb.addWidget(self._elevate_btn)
+        self._elevate_action = tb.addWidget(self._elevate_btn)
 
     def _build_central_ui(self) -> None:
         central = QWidget()
@@ -308,14 +316,14 @@ class MainWindow(QMainWindow):
                 f"background-color: #0e2920; color: {SUCCESS}; border: 1px solid {SUCCESS}; "
                 f"border-radius: 4px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
             )
-            self._elevate_btn.setVisible(False)
+            self._elevate_action.setVisible(False)
         else:
             self._admin_badge.setText("Yönetici Değil (Simülasyon Hazır)")
             self._admin_badge.setStyleSheet(
                 f"background-color: #2b1d0e; color: {WARNING}; border: 1px solid {WARNING}; "
                 f"border-radius: 4px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
             )
-            self._elevate_btn.setVisible(True)
+            self._elevate_action.setVisible(True)
 
     def _relaunch_as_admin(self) -> None:
         try:
@@ -368,6 +376,7 @@ class MainWindow(QMainWindow):
         self._scan_btn.setEnabled(False)
         self._defrag_btn.setEnabled(False)
         self._watch_btn.setEnabled(False)
+        self._recycle_btn.setEnabled(False)
         self._stop_btn.setEnabled(True)
         self._progress_bar.setVisible(True)
         self._progress_bar.setRange(0, 0)  # indeterminate until total known
@@ -405,8 +414,15 @@ class MainWindow(QMainWindow):
         self._scan_btn.setEnabled(True)
         self._defrag_btn.setEnabled(True)
         self._watch_btn.setEnabled(True)
+        self._recycle_btn.setEnabled(True)
         self._stop_btn.setEnabled(False)
         self._progress_bar.setVisible(False)
+
+        rb_files = [f for f in self._backend.files if is_recycle_bin_path(f.path)]
+        rb_bytes = sum(f.size_bytes for f in rb_files)
+        self._recycle_btn.setToolTip(
+            f"Geri Dönüşüm Kutusu ($RECYCLE.BIN): {len(rb_files):,} dosya ({format_bytes(rb_bytes)})"
+        )
 
         frag_count = sum(1 for f in self._backend.files if f.is_fragmented)
         self._status_lbl.setText(
@@ -572,7 +588,15 @@ class MainWindow(QMainWindow):
         else:
             mode = selected_mode
 
-        self._defrag_worker = DefragWorker(self._backend, target_files=target_files, mode=mode)
+        clusters_per_row = (
+            self._grid.cols * self._grid.clusters_per_cell if self._grid is not None else 0
+        )
+        self._defrag_worker = DefragWorker(
+            self._backend,
+            target_files=target_files,
+            mode=mode,
+            clusters_per_row=clusters_per_row,
+        )
         self._defrag_worker.progress.connect(self._on_defrag_progress)
         self._defrag_worker.finished_defrag.connect(self._on_defrag_finished)
         self._defrag_worker.failed.connect(self._on_worker_failed)
@@ -694,6 +718,41 @@ class MainWindow(QMainWindow):
         sel = [f for f in self._backend.files if f.file_id in id_set]
         if sel:
             self.start_defrag(sel)
+
+    def _on_empty_recycle_bin(self) -> None:
+        if self._backend is None or self._backend.volume_info is None:
+            return
+        vi = self._backend.volume_info
+        rb_files = [f for f in self._backend.files if is_recycle_bin_path(f.path)]
+        rb_bytes = sum(f.size_bytes for f in rb_files)
+        msg = (
+            f"{vi.drive_letter} sürücüsündeki Geri Dönüşüm Kutusu ($RECYCLE.BIN) kalıcı olarak boşaltılsın mı?\n\n"
+            f"Bulunan dosya: {len(rb_files):,}\n"
+            f"Açılacak alan: ~{format_bytes(rb_bytes)}"
+        )
+        reply = QMessageBox.question(
+            self,
+            "Çöp Kutusunu Temizle",
+            msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self.stop_active_jobs()
+        ok, detail = self._backend.empty_recycle_bin()
+        self._log(detail)
+        if not ok:
+            QMessageBox.warning(self, "Çöp Kutusu Temizlenemedi", detail)
+            return
+
+        self._status_lbl.setText(detail)
+        if vi.is_simulated:
+            self._refresh_full_projection()
+            self._recycle_btn.setToolTip("Geri Dönüşüm Kutusu ($RECYCLE.BIN): 0 dosya (0 B)")
+        else:
+            self.start_scan()
 
     def _on_worker_failed(self, err: str) -> None:
         self._progress_bar.setVisible(False)

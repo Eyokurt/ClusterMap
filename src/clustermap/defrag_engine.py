@@ -24,6 +24,7 @@ from clustermap.models import (
     MoveOperationReport,
     ProblematicFile,
     VolumeInfo,
+    is_recycle_bin_path,
 )
 from clustermap.speed_model import HddSpeedModel
 
@@ -500,6 +501,28 @@ class PlacementPlanner:
         return report
 
 
+def _compute_group_zone_starts(
+    files: list[FileEntry], total_clusters: int, clusters_per_row: int = 0
+) -> dict[FileGroup, int]:
+    """Compute target starting LCN for each FileGroup in OPTIMAL_ZONE_ORDER."""
+    group_clusters: dict[FileGroup, int] = {g: 0 for g in OPTIMAL_ZONE_ORDER}
+    for f in files:
+        if not f.is_locked and not f.is_system and f.cluster_count > 0 and not is_recycle_bin_path(f.path):
+            if f.group in group_clusters:
+                group_clusters[f.group] += f.cluster_count
+
+    starts: dict[FileGroup, int] = {}
+    cursor = 0
+    for grp in OPTIMAL_ZONE_ORDER:
+        if clusters_per_row > 0 and cursor % clusters_per_row != 0:
+            aligned = ((cursor // clusters_per_row) + 1) * clusters_per_row
+            if aligned < total_clusters:
+                cursor = aligned
+        starts[grp] = min(max(0, total_clusters - 1), cursor)
+        cursor += group_clusters[grp]
+    return starts
+
+
 class DefragExecutor:
     """Transparent defragmentation engine with pause/cancel and live telemetry."""
 
@@ -512,6 +535,7 @@ class DefragExecutor:
         progress_cb: Callable[[DefragProgress], None] | None = None,
         pause_event: threading.Event | None = None,
         cancel_event: threading.Event | None = None,
+        clusters_per_row: int = 0,
     ) -> tuple[int, list[ProblematicFile]]:
         vinfo = self.backend.volume_info
         if vinfo is None:
@@ -519,9 +543,18 @@ class DefragExecutor:
 
         candidates = target_files if target_files is not None else self.backend.files
         frag_files = [
-            f for f in candidates if f.is_fragmented and not f.is_locked and not f.is_system and f.cluster_count > 0
+            f
+            for f in candidates
+            if f.is_fragmented
+            and not f.is_locked
+            and not f.is_system
+            and f.cluster_count > 0
+            and not is_recycle_bin_path(f.path)
         ]
         frag_files.sort(key=lambda f: f.cluster_count)
+        zone_starts = _compute_group_zone_starts(
+            self.backend.files, vinfo.total_clusters, clusters_per_row
+        )
 
         total_files = len(frag_files)
         total_bytes = sum(f.size_bytes for f in frag_files)
@@ -562,7 +595,8 @@ class DefragExecutor:
                 break
 
             src_lcn = f.start_lcn
-            gap = free_idx.find_nearest_gap(f.cluster_count, 0)
+            preferred = zone_starts.get(f.group, 0) if target_files is None else 0
+            gap = free_idx.find_nearest_gap(f.cluster_count, preferred)
             if gap < 0:
                 prob = ProblematicFile(
                     path=f.path,
@@ -689,6 +723,7 @@ class ZoneOptimizerExecutor:
         progress_cb: Callable[[DefragProgress], None] | None = None,
         pause_event: threading.Event | None = None,
         cancel_event: threading.Event | None = None,
+        clusters_per_row: int = 0,
     ) -> tuple[int, list[ProblematicFile]]:
         vinfo = self.backend.volume_info
         if vinfo is None:
@@ -698,7 +733,11 @@ class ZoneOptimizerExecutor:
         movable = [
             f
             for f in self.backend.files
-            if not f.is_locked and not f.is_system and f.cluster_count > 0 and f.extents
+            if not f.is_locked
+            and not f.is_system
+            and f.cluster_count > 0
+            and f.extents
+            and not is_recycle_bin_path(f.path)
         ]
         movable.sort(
             key=lambda f: (
@@ -714,6 +753,11 @@ class ZoneOptimizerExecutor:
         moved_count = 0
         errors: list[ProblematicFile] = []
 
+        # Suffix cluster sums so row alignment never pushes remaining files past total_clusters
+        suffix_clusters = [0] * (total_files + 1)
+        for i in range(total_files - 1, -1, -1):
+            suffix_clusters[i] = suffix_clusters[i + 1] + movable[i].cluster_count
+
         total_clusters = vinfo.total_clusters
         free_idx = FreeSpaceIndex.from_bitmap_bytes(self.backend.get_bitmap_bytes(), total_clusters)
         locked_intervals = _build_locked_intervals(self.backend.files)
@@ -721,6 +765,7 @@ class ZoneOptimizerExecutor:
 
         t_start = time.perf_counter()
         cursor = 0
+        prev_group: FileGroup | None = None
 
         for idx, f in enumerate(movable):
             if cancel_event and cancel_event.is_set():
@@ -749,6 +794,18 @@ class ZoneOptimizerExecutor:
                     time.sleep(0.15)
             if cancel_event and cancel_event.is_set():
                 break
+
+            # Start each new file category on a fresh horizontal row boundary when space allows
+            if (
+                prev_group is not None
+                and f.group != prev_group
+                and clusters_per_row > 0
+                and cursor % clusters_per_row != 0
+            ):
+                next_row = ((cursor // clusters_per_row) + 1) * clusters_per_row
+                if next_row + suffix_clusters[idx] <= total_clusters:
+                    cursor = next_row
+            prev_group = f.group
 
             cl = f.cluster_count
             placed_ok = False
@@ -1021,11 +1078,13 @@ class DefragWorker(QThread):
         backend: DiskBackend,
         target_files: list[FileEntry] | None = None,
         mode: DefragMode = DefragMode.ZONE_PACK_GROUPS,
+        clusters_per_row: int = 0,
     ) -> None:
         super().__init__()
         self.backend = backend
         self.target_files = target_files
         self.mode = mode
+        self.clusters_per_row = clusters_per_row
         self.pause_event = threading.Event()
         self.cancel_event = threading.Event()
 
@@ -1046,6 +1105,7 @@ class DefragWorker(QThread):
                     progress_cb=lambda p: self.progress.emit(p),
                     pause_event=self.pause_event,
                     cancel_event=self.cancel_event,
+                    clusters_per_row=self.clusters_per_row,
                 )
             else:
                 moved, errs = DefragExecutor(self.backend).run(
@@ -1053,6 +1113,7 @@ class DefragWorker(QThread):
                     progress_cb=lambda p: self.progress.emit(p),
                     pause_event=self.pause_event,
                     cancel_event=self.cancel_event,
+                    clusters_per_row=self.clusters_per_row,
                 )
             bm = self.backend.get_bitmap_bytes()
             self.finished_defrag.emit(moved, errs, bm)

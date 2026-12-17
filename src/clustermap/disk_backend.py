@@ -20,6 +20,7 @@ from clustermap.models import (
     ProblematicFile,
     VolumeInfo,
     classify_file,
+    is_recycle_bin_path,
 )
 from clustermap.speed_model import HddSpeedModel
 
@@ -65,6 +66,10 @@ class DiskBackend(ABC):
     @abstractmethod
     def measure_read_speed(self, file_entry: FileEntry) -> float | None:
         ...
+
+    def empty_recycle_bin(self) -> tuple[bool, str]:
+        """Empty the Recycle Bin on this volume."""
+        return (False, "Bu sürücü türünde çöp kutusu temizleme desteklenmiyor.")
 
     def close(self) -> None:
         """Release any open OS handles."""
@@ -311,6 +316,27 @@ class SimulatedHddBackend(DiskBackend):
                     vinfo.free_bytes = (self._total_clusters - used_cl) * self._bytes_per_cluster
                     progress_cb(idx + 1, total_seed, path, vinfo, self.get_bitmap_bytes())
 
+            # Seed 6 realistic Recycle Bin files
+            for r_idx in range(6):
+                r_path = f"SIM:\\$RECYCLE.BIN\\S-1-5-21-demo\\$R_old_{r_idx + 1}.zip"
+                r_cl = 180 + r_idx * 45
+                r_lcn = self._find_free_gap(r_cl, int(self._total_clusters * (0.30 + r_idx * 0.08)))
+                if r_lcn >= 0 and self._allocate_range(next_id, r_lcn, r_cl):
+                    r_entry = FileEntry(
+                        file_id=next_id,
+                        path=r_path,
+                        name=os.path.basename(r_path),
+                        size_bytes=r_cl * self._bytes_per_cluster,
+                        cluster_count=r_cl,
+                        extents=[Extent(vcn=0, lcn=r_lcn, length=r_cl)],
+                        group=classify_file(r_path),
+                        is_locked=False,
+                        is_system=False,
+                    )
+                    self._files.append(r_entry)
+                    self._file_by_id[next_id] = r_entry
+                    next_id += 1
+
             used_cl = int(np.count_nonzero(self._bitmap))
             vinfo.free_bytes = (self._total_clusters - used_cl) * self._bytes_per_cluster
             return vinfo
@@ -395,6 +421,27 @@ class SimulatedHddBackend(DiskBackend):
         # Small realistic variance (+/- 1.5%)
         jitter = self._rng.uniform(-0.015, 0.015)
         return max(1.0, mb_s * (1.0 + jitter))
+
+    def empty_recycle_bin(self) -> tuple[bool, str]:
+        with self._lock:
+            removed = 0
+            freed_cl = 0
+            kept: list[FileEntry] = []
+            for f in self._files:
+                if is_recycle_bin_path(f.path):
+                    for ext in f.extents:
+                        self._bitmap[ext.lcn : ext.lcn + ext.length] = 0
+                        self._owner[ext.lcn : ext.lcn + ext.length] = -1
+                    freed_cl += f.cluster_count
+                    self._file_by_id.pop(f.file_id, None)
+                    removed += 1
+                else:
+                    kept.append(f)
+            self._files = kept
+            if self._volume_info is not None:
+                used_cl = int(np.count_nonzero(self._bitmap))
+                self._volume_info.free_bytes = (self._total_clusters - used_cl) * self._bytes_per_cluster
+            return (True, f"Çöp kutusundan {removed} dosya silindi ({freed_cl:,} cluster boşaltıldı).")
 
     def simulate_background_defrag_tick(self) -> FileEntry | None:
         """Move one fragmented file to a contiguous gap to demonstrate live bitmap watching."""
@@ -677,3 +724,9 @@ class WindowsNtfsBackend(DiskBackend):
 
     def measure_read_speed(self, file_entry: FileEntry) -> float | None:
         return win32_api.measure_file_read_speed_mb_s(file_entry.path)
+
+    def empty_recycle_bin(self) -> tuple[bool, str]:
+        ok, hr = win32_api.empty_recycle_bin(self._drive_letter)
+        if ok:
+            return (True, f"{self._drive_letter} çöp kutusu başarıyla boşaltıldı.")
+        return (False, f"Çöp kutusu boşaltılamadı (HRESULT: {hr}).")

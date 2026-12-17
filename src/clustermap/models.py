@@ -144,6 +144,17 @@ _SYSTEM_NAMES = {
 }
 
 
+def is_recycle_bin_path(path: str) -> bool:
+    """Return True if path resides inside the Windows Recycle Bin ($RECYCLE.BIN / RECYCLER)."""
+    lower = path.lower()
+    return (
+        "\\$recycle.bin\\" in lower
+        or lower.endswith("\\$recycle.bin")
+        or "\\recycler\\" in lower
+        or lower.endswith("\\recycler")
+    )
+
+
 def classify_file(path: str, is_system: bool = False, is_locked: bool = False) -> FileGroup:
     """Classify a file into a FileGroup based on path, system flags, and extension."""
     lower = path.lower()
