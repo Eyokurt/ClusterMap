@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 import os
 import random
 import threading
@@ -11,7 +12,7 @@ from typing import Callable
 
 import numpy as np
 
-from clustermap import win32_api
+from clustermap import mft_reader, win32_api
 from clustermap.models import (
     Extent,
     FileEntry,
@@ -483,12 +484,43 @@ class WindowsNtfsBackend(DiskBackend):
 
         _, _, bitmap_bytes = win32_api.get_volume_bitmap(handle, total_clusters)
         if progress_cb:
-            progress_cb(0, 0, f"{self._drive_letter}\\ (Bitmap okundu)", vinfo, bitmap_bytes)
+            progress_cb(0, 0, f"{self._drive_letter}\\ (Bitmap okundu, $MFT başlatılıyor...)", vinfo, bitmap_bytes)
 
+        # Fast path: sequential read-only $MFT parsing (50-100x faster on NTFS)
+        try:
+            mft_files, mft_probs = mft_reader.read_mft_volume(
+                handle,
+                self._drive_letter,
+                ntfs,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            if mft_files or (cancel_event and cancel_event.is_set()):
+                self._files = mft_files
+                self._problematic = mft_probs
+                if progress_cb:
+                    progress_cb(
+                        len(mft_files),
+                        len(mft_files),
+                        f"{self._drive_letter}\\ ($MFT taraması tamamlandı)",
+                        vinfo,
+                        self.get_bitmap_bytes(),
+                    )
+                return vinfo
+        except Exception as mft_exc:
+            if progress_cb:
+                progress_cb(
+                    0,
+                    0,
+                    f"$MFT okunamadı ({mft_exc}), klasör taramasına geçiliyor...",
+                    None,
+                    None,
+                )
+
+        # Fallback path: multi-threaded scandir + FSCTL_GET_RETRIEVAL_POINTERS
         root = f"{self._drive_letter}\\"
         stack = [root]
-        scanned = 0
-        next_id = 1
+        pending_files: list[tuple[str, str, int]] = []
 
         while stack:
             if cancel_event and cancel_event.is_set():
@@ -502,54 +534,10 @@ class WindowsNtfsBackend(DiskBackend):
                         try:
                             if entry.is_dir(follow_symlinks=False):
                                 stack.append(entry.path)
-                                continue
-                            if not entry.is_file(follow_symlinks=False):
-                                continue
-                            stat = entry.stat(follow_symlinks=False)
-                            size_bytes = stat.st_size
-                            if size_bytes == 0:
-                                continue
-
-                            extents, err = win32_api.get_file_extents(entry.path)
-                            is_locked = err is not None
-                            lock_reason = ""
-                            if err is not None:
-                                code_str, detail = win32_api.describe_win32_error(err)
-                                lock_reason = detail
-                                self._problematic.append(
-                                    ProblematicFile(
-                                        path=entry.path,
-                                        size_bytes=size_bytes,
-                                        fragments=0,
-                                        win32_error=err,
-                                        reason_code=code_str,
-                                        reason_detail=detail,
-                                    )
-                                )
-
-                            cl_count = sum(e.length for e in extents)
-                            if cl_count == 0 and not is_locked:
-                                # Resident small file stored directly inside MFT record
-                                continue
-
-                            is_sys = "\\windows\\" in entry.path.lower() or "\\system volume information\\" in entry.path.lower()
-                            f_entry = FileEntry(
-                                file_id=next_id,
-                                path=entry.path,
-                                name=entry.name,
-                                size_bytes=size_bytes,
-                                cluster_count=max(cl_count, (size_bytes + bytes_per_cluster - 1) // bytes_per_cluster),
-                                extents=extents,
-                                group=classify_file(entry.path, is_system=is_sys, is_locked=is_locked),
-                                is_locked=is_locked,
-                                is_system=is_sys,
-                                lock_reason=lock_reason,
-                            )
-                            self._files.append(f_entry)
-                            next_id += 1
-                            scanned += 1
-                            if progress_cb and scanned % 200 == 0:
-                                progress_cb(scanned, 0, entry.path, None, None)
+                            elif entry.is_file(follow_symlinks=False):
+                                sz = entry.stat(follow_symlinks=False).st_size
+                                if sz > 0:
+                                    pending_files.append((entry.path, entry.name, sz))
                         except OSError as exc:
                             err_no = getattr(exc, "winerror", 5) or 5
                             code_str, detail = win32_api.describe_win32_error(err_no)
@@ -577,8 +565,61 @@ class WindowsNtfsBackend(DiskBackend):
                     )
                 )
 
+        total_pending = len(pending_files)
+        next_id = 1
+        scanned = 0
+
+        def _query_one(item: tuple[str, str, int]) -> tuple[str, str, int, list[Extent], int | None]:
+            fpath, fname, sz = item
+            exts, err = win32_api.get_file_extents(fpath)
+            return (fpath, fname, sz, exts, err)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for fpath, fname, size_bytes, extents, err in pool.map(_query_one, pending_files, chunksize=64):
+                if cancel_event and cancel_event.is_set():
+                    break
+                is_locked = err is not None
+                lock_reason = ""
+                if err is not None:
+                    code_str, detail = win32_api.describe_win32_error(err)
+                    lock_reason = detail
+                    self._problematic.append(
+                        ProblematicFile(
+                            path=fpath,
+                            size_bytes=size_bytes,
+                            fragments=0,
+                            win32_error=err,
+                            reason_code=code_str,
+                            reason_detail=detail,
+                        )
+                    )
+                cl_count = sum(e.length for e in extents)
+                if cl_count == 0 and not is_locked:
+                    scanned += 1
+                    continue
+                lower_p = fpath.lower()
+                is_sys = "\\windows\\" in lower_p or "\\system volume information\\" in lower_p
+                self._files.append(
+                    FileEntry(
+                        file_id=next_id,
+                        path=fpath,
+                        name=fname,
+                        size_bytes=size_bytes,
+                        cluster_count=max(cl_count, (size_bytes + bytes_per_cluster - 1) // bytes_per_cluster),
+                        extents=extents,
+                        group=classify_file(fpath, is_system=is_sys, is_locked=is_locked),
+                        is_locked=is_locked,
+                        is_system=is_sys,
+                        lock_reason=lock_reason,
+                    )
+                )
+                next_id += 1
+                scanned += 1
+                if progress_cb and scanned % 250 == 0:
+                    progress_cb(scanned, total_pending, fpath, None, None)
+
         if progress_cb:
-            progress_cb(scanned, scanned, f"{self._drive_letter}\\ Tarama tamamlandı", vinfo, self.get_bitmap_bytes())
+            progress_cb(scanned, total_pending, f"{self._drive_letter}\\ Tarama tamamlandı", vinfo, self.get_bitmap_bytes())
         return vinfo
 
     def get_bitmap_bytes(self) -> bytes:

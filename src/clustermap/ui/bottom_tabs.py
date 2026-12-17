@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 
 from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
@@ -186,9 +187,12 @@ class BottomTabs(QTabWidget):
                 continue
             filtered.append(f)
 
-        # Sort fragmented and larger files first for immediate visibility
-        filtered.sort(key=lambda x: (not x.is_fragmented, -x.fragment_count, -x.size_bytes))
-        capped = filtered[:1500]  # keep UI instantaneous
+        # Pick top 1500 fragmented and largest files in O(N log K)
+        capped = heapq.nsmallest(
+            1500,
+            filtered,
+            key=lambda x: (not x.is_fragmented, -x.fragment_count, -x.size_bytes),
+        )
 
         self._file_table.setRowCount(len(capped))
         for r, f in enumerate(capped):

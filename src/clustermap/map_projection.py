@@ -9,6 +9,8 @@ import numpy as np
 
 from clustermap.models import FileEntry, FileGroup, GROUP_META
 
+_POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint16)
+
 
 @dataclass
 class DiskMapGrid:
@@ -79,6 +81,19 @@ class DiskMapGrid:
         if not bitmap_bytes or self.total_clusters <= 0:
             return
         raw = np.frombuffer(bitmap_bytes, dtype=np.uint8)
+        if self.clusters_per_cell >= 16 and (self.clusters_per_cell % 8 == 0):
+            # Fast byte-level popcount without unpacking gigabytes on multi-TB drives
+            bytes_per_cell = self.clusters_per_cell // 8
+            needed_bytes = self.total_cells * bytes_per_cell
+            counts = _POPCOUNT_LUT[raw[:needed_bytes]]
+            if len(counts) < needed_bytes:
+                padded = np.zeros(needed_bytes, dtype=np.uint16)
+                padded[: len(counts)] = counts
+                counts = padded
+            cell_sums = counts.reshape((self.total_cells, bytes_per_cell)).sum(axis=1, dtype=np.float32)
+            self.cell_occupancy = np.clip(cell_sums / float(self.clusters_per_cell), 0.0, 1.0)
+            return
+
         bits = np.unpackbits(raw, bitorder="little")[: self.total_clusters]
         needed = self.total_cells * self.clusters_per_cell
         if len(bits) < needed:

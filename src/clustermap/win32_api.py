@@ -142,6 +142,14 @@ kernel32.ReadFile.argtypes = [
 ]
 kernel32.ReadFile.restype = wintypes.BOOL
 
+kernel32.SetFilePointerEx.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_int64,
+    ctypes.POINTER(ctypes.c_int64),
+    wintypes.DWORD,
+]
+kernel32.SetFilePointerEx.restype = wintypes.BOOL
+
 kernel32.VirtualAlloc.argtypes = [
     ctypes.c_void_p,
     ctypes.c_size_t,
@@ -331,10 +339,53 @@ def get_ntfs_volume_data(vol_handle: int) -> dict[str, int]:
         "free_clusters": int(out.FreeClusters),
         "bytes_per_sector": int(out.BytesPerSector),
         "bytes_per_cluster": int(out.BytesPerCluster),
+        "bytes_per_file_record_segment": int(out.BytesPerFileRecordSegment),
+        "mft_valid_data_length": int(out.MftValidDataLength),
         "mft_start_lcn": int(out.MftStartLcn),
         "mft_zone_start": int(out.MftZoneStart),
         "mft_zone_end": int(out.MftZoneEnd),
     }
+
+
+def read_volume_bytes(vol_handle: int, byte_offset: int, size: int) -> bytes:
+    """Seek to sector-aligned `byte_offset` on a volume handle and read `size` bytes."""
+    if size <= 0:
+        return b""
+    new_pos = ctypes.c_int64(0)
+    ok_seek = kernel32.SetFilePointerEx(
+        wintypes.HANDLE(vol_handle),
+        ctypes.c_int64(byte_offset),
+        ctypes.byref(new_pos),
+        0,  # FILE_BEGIN
+    )
+    if not ok_seek:
+        err = ctypes.get_last_error()
+        code_str, detail = describe_win32_error(err)
+        raise OSError(err, f"Hacim konumlandırılamadı ({code_str}): {detail}")
+
+    buf = (ctypes.c_ubyte * size)()
+    total_read = 0
+    bytes_read = wintypes.DWORD(0)
+    base_addr = ctypes.addressof(buf)
+    while total_read < size:
+        ok_read = kernel32.ReadFile(
+            wintypes.HANDLE(vol_handle),
+            ctypes.c_void_p(base_addr + total_read),
+            size - total_read,
+            ctypes.byref(bytes_read),
+            None,
+        )
+        if not ok_read:
+            err = ctypes.get_last_error()
+            code_str, detail = describe_win32_error(err)
+            raise OSError(err, f"Hacim okuma hatası ({code_str}): {detail}")
+        if bytes_read.value == 0:
+            break
+        total_read += bytes_read.value
+
+    if total_read == size:
+        return bytes(buf)
+    return bytes(buf[:total_read])
 
 
 def get_volume_bitmap(vol_handle: int, total_clusters_hint: int) -> tuple[int, int, bytes]:
