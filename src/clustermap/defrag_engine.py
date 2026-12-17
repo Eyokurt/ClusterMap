@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from dataclasses import replace
+import os
 import threading
 import time
 from typing import Callable
@@ -13,9 +14,12 @@ from PySide6.QtCore import QThread, Signal
 
 from clustermap.disk_backend import DiskBackend, SimulatedHddBackend
 from clustermap.models import (
+    OPTIMAL_ZONE_ORDER,
+    DefragMode,
     DefragProgress,
     Extent,
     FileEntry,
+    FileGroup,
     MoveMode,
     MoveOperationReport,
     ProblematicFile,
@@ -611,6 +615,331 @@ class DefragExecutor:
         return (moved_count, errors)
 
 
+class ExtentIndex:
+    """Fast sorted interval index of movable file extents for O(log N) overlap queries."""
+
+    def __init__(self, files: list[FileEntry]) -> None:
+        raw: list[tuple[int, int, FileEntry]] = []
+        max_len = 0
+        for f in files:
+            if f.is_locked or f.is_system:
+                continue
+            for ext in f.extents:
+                if ext.lcn >= 0 and ext.length > 0:
+                    raw.append((ext.lcn, ext.lcn + ext.length, f))
+                    if ext.length > max_len:
+                        max_len = ext.length
+        raw.sort(key=lambda item: item[0])
+        self._items = raw
+        self._starts = [item[0] for item in raw]
+        self._max_len = max_len
+
+    def remove_file(self, file_entry: FileEntry, extents: list[Extent]) -> None:
+        fid = file_entry.file_id
+        for ext in extents:
+            if ext.lcn < 0 or ext.length <= 0:
+                continue
+            idx = bisect_left(self._starts, ext.lcn)
+            while idx < len(self._items) and self._starts[idx] == ext.lcn:
+                if self._items[idx][2].file_id == fid:
+                    self._items.pop(idx)
+                    self._starts.pop(idx)
+                    break
+                idx += 1
+
+    def add_file(self, file_entry: FileEntry) -> None:
+        for ext in file_entry.extents:
+            if ext.lcn < 0 or ext.length <= 0:
+                continue
+            idx = bisect_left(self._starts, ext.lcn)
+            self._items.insert(idx, (ext.lcn, ext.lcn + ext.length, file_entry))
+            self._starts.insert(idx, ext.lcn)
+            if ext.length > self._max_len:
+                self._max_len = ext.length
+
+    def find_overlapping(
+        self, win_start: int, win_end: int, exclude_id: int = -1
+    ) -> list[FileEntry]:
+        """Return deduplicated movable files overlapping [win_start, win_end)."""
+        if not self._items:
+            return []
+        min_start = win_start - self._max_len
+        idx = bisect_left(self._starts, win_end) - 1
+        seen: set[int] = set()
+        result: list[FileEntry] = []
+        while idx >= 0:
+            s, e, f = self._items[idx]
+            if s < min_start:
+                break
+            if e > win_start and f.file_id != exclude_id and f.file_id not in seen:
+                seen.add(f.file_id)
+                result.append(f)
+            idx -= 1
+        return result
+
+
+class ZoneOptimizerExecutor:
+    """Full platter optimizer: packs files tightly by group & folder from outer tracks inward."""
+
+    def __init__(self, backend: DiskBackend) -> None:
+        self.backend = backend
+
+    def run(
+        self,
+        progress_cb: Callable[[DefragProgress], None] | None = None,
+        pause_event: threading.Event | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[int, list[ProblematicFile]]:
+        vinfo = self.backend.volume_info
+        if vinfo is None:
+            return (0, [])
+
+        group_rank: dict[FileGroup, int] = {g: i for i, g in enumerate(OPTIMAL_ZONE_ORDER)}
+        movable = [
+            f
+            for f in self.backend.files
+            if not f.is_locked and not f.is_system and f.cluster_count > 0 and f.extents
+        ]
+        movable.sort(
+            key=lambda f: (
+                group_rank.get(f.group, len(OPTIMAL_ZONE_ORDER)),
+                os.path.dirname(f.path).lower(),
+                f.name.lower(),
+            )
+        )
+
+        total_files = len(movable)
+        total_bytes = sum(f.size_bytes for f in movable)
+        bytes_moved = 0
+        moved_count = 0
+        errors: list[ProblematicFile] = []
+
+        total_clusters = vinfo.total_clusters
+        free_idx = FreeSpaceIndex.from_bitmap_bytes(self.backend.get_bitmap_bytes(), total_clusters)
+        locked_intervals = _build_locked_intervals(self.backend.files)
+        extent_idx = ExtentIndex(self.backend.files)
+
+        t_start = time.perf_counter()
+        cursor = 0
+
+        for idx, f in enumerate(movable):
+            if cancel_event and cancel_event.is_set():
+                break
+            if pause_event and pause_event.is_set():
+                if progress_cb:
+                    progress_cb(
+                        DefragProgress(
+                            total_files=total_files,
+                            processed_files=idx,
+                            moved_files=moved_count,
+                            failed_files=len(errors),
+                            bytes_moved=bytes_moved,
+                            total_bytes_to_move=total_bytes,
+                            current_file=f.path,
+                            source_lcn=f.start_lcn,
+                            target_lcn=-1,
+                            speed_mb_s=0.0,
+                            eta_seconds=0.0,
+                            is_paused=True,
+                        )
+                    )
+                while pause_event.is_set():
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    time.sleep(0.15)
+            if cancel_event and cancel_event.is_set():
+                break
+
+            cl = f.cluster_count
+            placed_ok = False
+            skip_file = False
+
+            while not placed_ok and not skip_file:
+                if cancel_event and cancel_event.is_set():
+                    break
+
+                # Advance cursor past any locked/system intervals
+                cursor = self._advance_past_locked(locked_intervals, cursor, cl)
+                if cursor + cl > total_clusters:
+                    skip_file = True
+                    break
+
+                # Already in exact optimal contiguous position
+                if len(f.extents) == 1 and f.extents[0].lcn == cursor:
+                    cursor += cl
+                    placed_ok = True
+                    break
+
+                win_start = cursor
+                win_end = cursor + cl
+
+                # Self-overlap guard: move f out to inner free gap if its own extents overlap [win_start, win_end)
+                if any(ext.lcn < win_end and (ext.lcn + ext.length) > win_start for ext in f.extents):
+                    temp_gap = free_idx.find_nearest_gap(
+                        cl, max(0, total_clusters - cl), forbidden_range=(0, win_end)
+                    )
+                    if temp_gap < 0:
+                        # Cannot relocate self out of target window; advance past self's first overlapping extent
+                        overlap_end = max(
+                            ext.lcn + ext.length
+                            for ext in f.extents
+                            if ext.lcn < win_end and (ext.lcn + ext.length) > win_start
+                        )
+                        cursor = overlap_end
+                        continue
+                    old_self = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                    ok_tmp, prob_tmp = self.backend.move_file_to_lcn(f, temp_gap)
+                    if ok_tmp:
+                        extent_idx.remove_file(f, old_self)
+                        extent_idx.add_file(f)
+                        for e in old_self:
+                            free_idx.mark_free(e.lcn, e.length)
+                        free_idx.mark_allocated(temp_gap, cl)
+                        moved_count += 1
+                        bytes_moved += f.size_bytes
+                    else:
+                        if prob_tmp is not None:
+                            errors.append(prob_tmp)
+                        locked_intervals = _merge_intervals(
+                            locked_intervals + [(e.lcn, e.lcn + e.length) for e in f.extents]
+                        )
+                        skip_file = True
+                        break
+
+                # Evacuate any movable occupants overlapping [win_start, win_end) strictly inward (>= win_end)
+                occupants = extent_idx.find_overlapping(win_start, win_end, exclude_id=f.file_id)
+                blocked_retry = False
+                for occ in occupants:
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    evac_gap = free_idx.find_nearest_gap(
+                        occ.cluster_count,
+                        max(0, total_clusters - occ.cluster_count),
+                        forbidden_range=(0, win_end),
+                    )
+                    if evac_gap < 0:
+                        errors.append(
+                            ProblematicFile(
+                                path=occ.path,
+                                size_bytes=occ.size_bytes,
+                                fragments=occ.fragment_count,
+                                win32_error=112,
+                                reason_code="TAHLIYE_ALAN_YOK",
+                                reason_detail="Optimizasyon tahliyesi için iç bölgede yeterli boşluk yok.",
+                                lcn_start=occ.start_lcn,
+                            )
+                        )
+                        # Advance cursor past this occupant so optimizer never stalls
+                        occ_end = max(
+                            e.lcn + e.length
+                            for e in occ.extents
+                            if e.lcn < win_end and (e.lcn + e.length) > win_start
+                        )
+                        cursor = occ_end
+                        blocked_retry = True
+                        break
+
+                    old_occ = [Extent(e.vcn, e.lcn, e.length) for e in occ.extents]
+                    ok_occ, prob_occ = self.backend.move_file_to_lcn(occ, evac_gap)
+                    if ok_occ:
+                        extent_idx.remove_file(occ, old_occ)
+                        extent_idx.add_file(occ)
+                        for e in old_occ:
+                            free_idx.mark_free(e.lcn, e.length)
+                        free_idx.mark_allocated(evac_gap, occ.cluster_count)
+                        moved_count += 1
+                        bytes_moved += occ.size_bytes
+                    else:
+                        if prob_occ is not None:
+                            errors.append(prob_occ)
+                        # Treat immovable occupant as locked obstacle and advance cursor past it
+                        occ_ranges = [(e.lcn, e.lcn + e.length) for e in occ.extents if e.lcn >= 0]
+                        locked_intervals = _merge_intervals(locked_intervals + occ_ranges)
+                        blocked_retry = True
+                        break
+
+                if blocked_retry:
+                    continue
+
+                # Window [cursor, cursor + cl) is now clear; place f!
+                src_lcn = f.start_lcn
+                old_exts = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                ok, prob = self.backend.move_file_to_lcn(f, cursor)
+                if ok:
+                    extent_idx.remove_file(f, old_exts)
+                    extent_idx.add_file(f)
+                    for e in old_exts:
+                        free_idx.mark_free(e.lcn, e.length)
+                    free_idx.mark_allocated(cursor, cl)
+                    moved_count += 1
+                    bytes_moved += f.size_bytes
+                    cursor += cl
+                    placed_ok = True
+
+                    elapsed = max(0.05, time.perf_counter() - t_start)
+                    speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
+                    remaining_bytes = max(0, total_bytes - (idx + 1) * (total_bytes // max(1, total_files)))
+                    eta_s = (remaining_bytes / (1024 * 1024)) / max(1.0, speed_mb_s) if speed_mb_s > 0.1 else 0.0
+                    if progress_cb:
+                        progress_cb(
+                            DefragProgress(
+                                total_files=total_files,
+                                processed_files=idx + 1,
+                                moved_files=moved_count,
+                                failed_files=len(errors),
+                                bytes_moved=bytes_moved,
+                                total_bytes_to_move=total_bytes,
+                                current_file=f.path,
+                                source_lcn=src_lcn,
+                                target_lcn=win_start,
+                                speed_mb_s=speed_mb_s,
+                                eta_seconds=eta_s,
+                                is_paused=False,
+                                moved_file=f,
+                                old_extents=old_exts,
+                            )
+                        )
+                else:
+                    if prob is not None:
+                        errors.append(prob)
+                    # Runtime lock or collision: advance cursor past this window and skip file
+                    cursor = win_end
+                    skip_file = True
+
+            if not placed_ok and progress_cb and (idx % 10 == 0 or idx == total_files - 1):
+                elapsed = max(0.05, time.perf_counter() - t_start)
+                speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
+                progress_cb(
+                    DefragProgress(
+                        total_files=total_files,
+                        processed_files=idx + 1,
+                        moved_files=moved_count,
+                        failed_files=len(errors),
+                        bytes_moved=bytes_moved,
+                        total_bytes_to_move=total_bytes,
+                        current_file=f.path,
+                        source_lcn=f.start_lcn,
+                        target_lcn=-1,
+                        speed_mb_s=speed_mb_s,
+                        eta_seconds=0.0,
+                        is_paused=False,
+                    )
+                )
+
+        return (moved_count, errors)
+
+    @staticmethod
+    def _advance_past_locked(
+        locked_intervals: list[tuple[int, int]], cursor: int, length: int
+    ) -> int:
+        for ls, le in locked_intervals:
+            if ls >= cursor + length:
+                break
+            if le > cursor:
+                cursor = le
+        return cursor
+
+
 class ScanWorker(QThread):
     """Background worker that scans volume bitmap and file extents."""
 
@@ -687,10 +1016,16 @@ class DefragWorker(QThread):
     finished_defrag = Signal(int, object, object)  # (moved, errors, bytes | None)
     failed = Signal(str)
 
-    def __init__(self, backend: DiskBackend, target_files: list[FileEntry] | None = None) -> None:
+    def __init__(
+        self,
+        backend: DiskBackend,
+        target_files: list[FileEntry] | None = None,
+        mode: DefragMode = DefragMode.ZONE_PACK_GROUPS,
+    ) -> None:
         super().__init__()
         self.backend = backend
         self.target_files = target_files
+        self.mode = mode
         self.pause_event = threading.Event()
         self.cancel_event = threading.Event()
 
@@ -706,13 +1041,19 @@ class DefragWorker(QThread):
 
     def run(self) -> None:
         try:
-            executor = DefragExecutor(self.backend)
-            moved, errs = executor.run(
-                target_files=self.target_files,
-                progress_cb=lambda p: self.progress.emit(p),
-                pause_event=self.pause_event,
-                cancel_event=self.cancel_event,
-            )
+            if self.mode == DefragMode.ZONE_PACK_GROUPS and self.target_files is None:
+                moved, errs = ZoneOptimizerExecutor(self.backend).run(
+                    progress_cb=lambda p: self.progress.emit(p),
+                    pause_event=self.pause_event,
+                    cancel_event=self.cancel_event,
+                )
+            else:
+                moved, errs = DefragExecutor(self.backend).run(
+                    target_files=self.target_files,
+                    progress_cb=lambda p: self.progress.emit(p),
+                    pause_event=self.pause_event,
+                    cancel_event=self.cancel_event,
+                )
             bm = self.backend.get_bitmap_bytes()
             self.finished_defrag.emit(moved, errs, bm)
         except Exception as exc:

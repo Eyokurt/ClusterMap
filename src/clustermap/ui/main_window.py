@@ -34,6 +34,7 @@ from clustermap.defrag_engine import (
 from clustermap.disk_backend import DiskBackend, SimulatedHddBackend, WindowsNtfsBackend
 from clustermap.map_projection import DiskMapGrid
 from clustermap.models import (
+    DefragMode,
     DefragProgress,
     DriveSummary,
     FileEntry,
@@ -116,7 +117,16 @@ class MainWindow(QMainWindow):
 
         tb.addSeparator()
 
-        self._defrag_btn = QPushButton("Parçalıları Birleştir")
+        self._defrag_mode_combo = QComboBox()
+        self._defrag_mode_combo.addItem("Grupları Diz (Optimize)", DefragMode.ZONE_PACK_GROUPS)
+        self._defrag_mode_combo.addItem("Hızlı (Parçalılar)", DefragMode.FRAGMENTED_ONLY)
+        self._defrag_mode_combo.setToolTip(
+            "Grupları Diz: Tüm dosyaları gruplarına göre dış halkadan içeriye sıkıştırır.\n"
+            "Hızlı: Yalnızca parçalı dosyaları tek parça haline getirir."
+        )
+        tb.addWidget(self._defrag_mode_combo)
+
+        self._defrag_btn = QPushButton("Optimize Et")
         self._defrag_btn.setIcon(make_icon("play", TEXT_PRIMARY, 15))
         self._defrag_btn.setEnabled(False)
         self._defrag_btn.clicked.connect(lambda: self.start_defrag(None))
@@ -549,18 +559,26 @@ class MainWindow(QMainWindow):
 
         self._scan_btn.setEnabled(False)
         self._defrag_btn.setEnabled(False)
+        self._defrag_mode_combo.setEnabled(False)
         self._pause_btn.setEnabled(True)
         self._stop_btn.setEnabled(True)
         self._progress_bar.setVisible(True)
         self._progress_bar.setRange(0, 100)
         self._progress_bar.setValue(0)
 
-        self._defrag_worker = DefragWorker(self._backend, target_files=target_files)
+        selected_mode = self._defrag_mode_combo.currentData()
+        if target_files is not None or not isinstance(selected_mode, DefragMode):
+            mode = DefragMode.FRAGMENTED_ONLY
+        else:
+            mode = selected_mode
+
+        self._defrag_worker = DefragWorker(self._backend, target_files=target_files, mode=mode)
         self._defrag_worker.progress.connect(self._on_defrag_progress)
         self._defrag_worker.finished_defrag.connect(self._on_defrag_finished)
         self._defrag_worker.failed.connect(self._on_worker_failed)
         self._defrag_worker.start()
-        self._log("Defragmantasyon başlatıldı.")
+        mode_name = "Grup & Bölge Optimizasyonu" if mode == DefragMode.ZONE_PACK_GROUPS else "Hızlı Parça Birleştirme"
+        self._log(f"{mode_name} başlatıldı.")
 
     def _on_defrag_progress(self, p: DefragProgress) -> None:
         pct = int((p.processed_files / max(1, p.total_files)) * 100)
@@ -589,6 +607,7 @@ class MainWindow(QMainWindow):
         self._map_widget.set_active_transfer(None, None)
         self._scan_btn.setEnabled(True)
         self._defrag_btn.setEnabled(True)
+        self._defrag_mode_combo.setEnabled(True)
         self._pause_btn.setEnabled(False)
         self._pause_btn.setText("Duraklat")
         self._stop_btn.setEnabled(False)
@@ -701,6 +720,7 @@ class MainWindow(QMainWindow):
         self._stop_btn.setEnabled(False)
         self._pause_btn.setEnabled(False)
         self._scan_btn.setEnabled(True)
+        self._defrag_mode_combo.setEnabled(True)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.stop_active_jobs()

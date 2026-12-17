@@ -58,6 +58,15 @@ DISPLAY_GROUPS: list[FileGroup] = [
     FileGroup.FREE,
 ]
 
+OPTIMAL_ZONE_ORDER: list[FileGroup] = [
+    FileGroup.EXECUTABLE,
+    FileGroup.DOCUMENT_CODE,
+    FileGroup.GAME_ARCHIVE,
+    FileGroup.IMAGE_DESIGN,
+    FileGroup.VIDEO_MEDIA,
+    FileGroup.OTHER,
+]
+
 _EXT_MAP: dict[str, FileGroup] = {
     # Executables & system binaries
     ".exe": FileGroup.EXECUTABLE,
@@ -279,6 +288,13 @@ class MoveMode(str, Enum):
 
     EVACUATE_AND_PLACE = "EVACUATE_AND_PLACE"
     NEAREST_FREE_GAP = "NEAREST_FREE_GAP"
+
+
+class DefragMode(str, Enum):
+    """Full disk optimization strategy."""
+
+    ZONE_PACK_GROUPS = "ZONE_PACK_GROUPS"
+    FRAGMENTED_ONLY = "FRAGMENTED_ONLY"
 
 
 @dataclass(slots=True)
