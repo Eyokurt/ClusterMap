@@ -32,6 +32,7 @@ from clustermap.defrag_engine import (
     DefragWorker,
     LiveWatcherWorker,
     PlacementWorker,
+    PreviewWorker,
     ScanWorker,
     SlidingPlacementWorker,
 )
@@ -44,6 +45,7 @@ from clustermap.models import (
     FileEntry,
     MoveMode,
     MoveOperationReport,
+    OptimizationPreviewResult,
     PlacementSpeedEstimate,
     ProblematicFile,
     VolumeInfo,
@@ -91,6 +93,11 @@ class MainWindow(QMainWindow):
         self._defrag_worker: DefragWorker | None = None
         self._sliding_worker: SlidingPlacementWorker | None = None
         self._watcher_worker: LiveWatcherWorker | None = None
+        self._preview_worker: PreviewWorker | None = None
+
+        self._preview_result: OptimizationPreviewResult | None = None
+        self._preview_grid: DiskMapGrid | None = None
+        self._preview_active: bool = False
 
         self._watcher_timer = QTimer(self)
         self._watcher_timer.setInterval(250)
@@ -133,6 +140,7 @@ class MainWindow(QMainWindow):
             "Grupları Diz: Tüm dosyaları gruplarına göre dış halkadan içeriye sıkıştırır.\n"
             "Hızlı: Yalnızca parçalı dosyaları tek parça haline getirir."
         )
+        self._defrag_mode_combo.currentIndexChanged.connect(self._on_defrag_mode_changed)
         tb.addWidget(self._defrag_mode_combo)
 
         self._defrag_btn = QPushButton("Optimize Et")
@@ -140,6 +148,20 @@ class MainWindow(QMainWindow):
         self._defrag_btn.setEnabled(False)
         self._defrag_btn.clicked.connect(lambda: self.start_defrag(None))
         tb.addWidget(self._defrag_btn)
+
+        self._preview_btn = QPushButton("Önizleme")
+        self._preview_btn.setIcon(make_icon("preview", ACCENT, 15))
+        self._preview_btn.setToolTip(
+            "Diski değiştirmeden seçili algoritmanın bitiş düzenini 1'e 1 hesaplayıp haritada gösterir"
+        )
+        self._preview_btn.setCheckable(True)
+        self._preview_btn.setEnabled(False)
+        self._preview_btn.setStyleSheet(
+            f"QPushButton:checked {{ background-color: #1b364d; color: {TEXT_PRIMARY}; "
+            f"border: 1px solid {ACCENT}; font-weight: 600; }}"
+        )
+        self._preview_btn.clicked.connect(self._on_preview_btn_clicked)
+        tb.addWidget(self._preview_btn)
 
         self._pause_btn = QPushButton("Duraklat")
         self._pause_btn.setIcon(make_icon("pause", TEXT_PRIMARY, 15))
@@ -363,6 +385,7 @@ class MainWindow(QMainWindow):
     def start_scan(self) -> None:
         if self._scan_worker and self._scan_worker.isRunning():
             return
+        self._exit_preview_view(clear_cache=True)
         self.stop_active_jobs()
 
         summary = self._drive_combo.currentData()
@@ -388,6 +411,7 @@ class MainWindow(QMainWindow):
 
         self._scan_btn.setEnabled(False)
         self._defrag_btn.setEnabled(False)
+        self._preview_btn.setEnabled(False)
         self._watch_btn.setEnabled(False)
         self._recycle_btn.setEnabled(False)
         self._stop_btn.setEnabled(True)
@@ -426,6 +450,7 @@ class MainWindow(QMainWindow):
 
         self._scan_btn.setEnabled(True)
         self._defrag_btn.setEnabled(True)
+        self._preview_btn.setEnabled(True)
         self._watch_btn.setEnabled(True)
         self._recycle_btn.setEnabled(True)
         self._stop_btn.setEnabled(False)
@@ -473,6 +498,7 @@ class MainWindow(QMainWindow):
     def _on_cols_changed(self) -> None:
         if self._grid is None or self._backend is None or self._backend.volume_info is None:
             return
+        self._exit_preview_view(clear_cache=True)
         cols = int(self._cols_combo.currentData() or 128)
         self._grid.reconfigure(self._backend.volume_info.total_clusters, cols)
         self._refresh_full_projection()
@@ -525,6 +551,7 @@ class MainWindow(QMainWindow):
             return
         if self._place_worker and self._place_worker.isRunning():
             return
+        self._exit_preview_view(clear_cache=True)
 
         file_ids = set(payload.get("file_ids", []))
         files = [f for f in self._backend.files if f.file_id in file_ids]
@@ -539,6 +566,7 @@ class MainWindow(QMainWindow):
         self._progress_bar.setRange(0, 0)
         self._scan_btn.setEnabled(False)
         self._defrag_btn.setEnabled(False)
+        self._preview_btn.setEnabled(False)
 
         self._place_worker = PlacementWorker(
             backend=self._backend,
@@ -561,6 +589,7 @@ class MainWindow(QMainWindow):
         self._progress_bar.setVisible(False)
         self._scan_btn.setEnabled(True)
         self._defrag_btn.setEnabled(True)
+        self._preview_btn.setEnabled(True)
 
         if report.errors:
             self._problematic_all.extend(report.errors)
@@ -604,9 +633,14 @@ class MainWindow(QMainWindow):
             return
         if self._defrag_worker and self._defrag_worker.isRunning():
             return
+        if self._preview_worker and self._preview_worker.isRunning():
+            self._preview_worker.cancel()
+            self._preview_worker.wait(2000)
+        self._exit_preview_view(clear_cache=True)
 
         self._scan_btn.setEnabled(False)
         self._defrag_btn.setEnabled(False)
+        self._preview_btn.setEnabled(False)
         self._defrag_mode_combo.setEnabled(False)
         self._pause_btn.setEnabled(True)
         self._stop_btn.setEnabled(True)
@@ -676,6 +710,7 @@ class MainWindow(QMainWindow):
         self._map_widget.set_active_transfer(None, None)
         self._scan_btn.setEnabled(True)
         self._defrag_btn.setEnabled(True)
+        self._preview_btn.setEnabled(True)
         self._defrag_mode_combo.setEnabled(True)
         self._pause_btn.setEnabled(False)
         self._pause_btn.setText("Duraklat")
@@ -734,6 +769,7 @@ class MainWindow(QMainWindow):
             if self._backend is None or self._backend.volume_info is None:
                 self._watch_btn.setChecked(False)
                 return
+            self._exit_preview_view(clear_cache=True)
             self._watcher_worker = LiveWatcherWorker(self._backend, poll_interval_s=1.2)
             self._watcher_worker.bitmap_changed.connect(self._on_watcher_bitmap_changed)
             self._watcher_worker.status_error.connect(lambda err: self._log(f"İzleyici Hatası: {err}"))
@@ -769,20 +805,180 @@ class MainWindow(QMainWindow):
     def _on_watcher_fade_tick(self) -> None:
         self._map_widget.tick_watcher_fade()
 
+    def _active_grid(self) -> DiskMapGrid | None:
+        if self._preview_active and self._preview_grid is not None:
+            return self._preview_grid
+        return self._grid
+
+    def _active_files(self) -> list[FileEntry]:
+        if self._preview_active and self._preview_result is not None:
+            return self._preview_result.files
+        return self._backend.files if self._backend is not None else []
+
     def _on_map_cell_clicked(self, row: int, col: int, lcn_start: int) -> None:
-        if self._grid is None:
+        grid = self._active_grid()
+        if grid is None:
             return
-        lcn_s, lcn_e = self._grid.row_col_to_lcn_range(row, col)
-        files = self._grid.files_at_row_col(row, col)
+        lcn_s, lcn_e = grid.row_col_to_lcn_range(row, col)
+        files = grid.files_at_row_col(row, col)
         self._bottom_tabs.inspect_cell(row, col, lcn_s, lcn_e, files)
         self._map_widget.set_selected_files(files)
 
     def _on_table_files_selected(self, file_ids: list[int]) -> None:
-        if self._backend is None:
+        files = self._active_files()
+        if not files:
             return
         id_set = set(file_ids)
-        sel = [f for f in self._backend.files if f.file_id in id_set]
+        sel = [f for f in files if f.file_id in id_set]
         self._map_widget.set_selected_files(sel)
+
+    def _on_defrag_mode_changed(self) -> None:
+        self._preview_result = None
+        self._preview_grid = None
+        if self._preview_active:
+            self._start_preview_computation()
+
+    def _on_preview_btn_clicked(self, checked: bool) -> None:
+        if not checked:
+            self._exit_preview_view(clear_cache=False)
+            return
+        if self._backend is None or self._backend.volume_info is None or self._grid is None:
+            self._preview_btn.setChecked(False)
+            return
+        mode = self._selected_defrag_mode()
+        cols = int(self._cols_combo.currentData() or 128)
+        if (
+            self._preview_result is not None
+            and self._preview_grid is not None
+            and self._preview_result.mode == mode
+            and self._preview_result.cols == cols
+        ):
+            self._enter_preview_view(self._preview_result, self._preview_grid)
+            return
+        self._start_preview_computation()
+
+    def _start_preview_computation(self) -> None:
+        if self._backend is None or self._backend.volume_info is None or self._grid is None:
+            self._preview_btn.setChecked(False)
+            return
+        if self._preview_worker and self._preview_worker.isRunning():
+            return
+        if (
+            (self._defrag_worker and self._defrag_worker.isRunning())
+            or (self._sliding_worker and self._sliding_worker.isRunning())
+            or (self._place_worker and self._place_worker.isRunning())
+        ):
+            self._preview_btn.setChecked(False)
+            return
+        if self._watch_btn.isChecked():
+            self._watch_btn.setChecked(False)
+
+        mode = self._selected_defrag_mode()
+        cols = int(self._cols_combo.currentData() or 128)
+        clusters_per_row = self._grid.cols * self._grid.clusters_per_cell
+        vinfo = self._backend.volume_info
+        bm = self._backend.get_bitmap_bytes()
+
+        self._scan_btn.setEnabled(False)
+        self._defrag_btn.setEnabled(False)
+        self._preview_btn.setEnabled(False)
+        self._defrag_mode_combo.setEnabled(False)
+        self._stop_btn.setEnabled(True)
+        self._progress_bar.setVisible(True)
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
+        self._status_lbl.setText(f"Önizleme hesaplanıyor ({self._defrag_mode_combo.currentText()})...")
+        self._log(f"Önizleme hesaplaması başlatıldı: {self._defrag_mode_combo.currentText()}")
+
+        self._preview_worker = PreviewWorker(
+            source_vinfo=vinfo,
+            source_files=self._backend.files,
+            source_bitmap_bytes=bm,
+            mode=mode,
+            cols=cols,
+            clusters_per_row=clusters_per_row,
+            enforce_mft_zone=True,
+        )
+        self._preview_worker.progress.connect(self._on_preview_progress)
+        self._preview_worker.finished_preview.connect(self._on_preview_finished)
+        self._preview_worker.failed.connect(self._on_worker_failed)
+        self._preview_worker.start()
+
+    def _on_preview_progress(self, pct: int, msg: str) -> None:
+        self._progress_bar.setValue(max(0, min(100, pct)))
+        self._status_lbl.setText(msg)
+
+    def _on_preview_finished(
+        self, result: OptimizationPreviewResult, preview_grid: DiskMapGrid | None
+    ) -> None:
+        self._progress_bar.setVisible(False)
+        self._stop_btn.setEnabled(False)
+        self._scan_btn.setEnabled(True)
+        self._defrag_btn.setEnabled(True)
+        self._preview_btn.setEnabled(True)
+        self._defrag_mode_combo.setEnabled(True)
+
+        if result.cancelled or preview_grid is None:
+            self._preview_btn.setChecked(False)
+            self._preview_active = False
+            self._status_lbl.setText("Önizleme hesaplaması iptal edildi.")
+            self._telemetry_lbl.setText("")
+            self._log("Önizleme hesaplaması iptal edildi.")
+            return
+
+        self._preview_result = result
+        self._preview_grid = preview_grid
+        self._enter_preview_view(result, preview_grid)
+        self._log(
+            f"Önizleme hazır: {result.moved_operations:,} taşıma, "
+            f"parçalı {result.fragmented_before:,} -> {result.fragmented_after:,} "
+            f"({result.elapsed_seconds:.2f} sn)"
+        )
+
+    def _enter_preview_view(
+        self, result: OptimizationPreviewResult, preview_grid: DiskMapGrid
+    ) -> None:
+        self._preview_active = True
+        self._preview_btn.setChecked(True)
+        self._preview_btn.setText("Gerçek Harita")
+        banner = (
+            f"ÖNİZLEME ({self._defrag_mode_combo.currentText()}) · "
+            f"Parçalı: {result.fragmented_before:,} -> {result.fragmented_after:,} · DİSK DEĞİŞTİRİLMEDİ"
+        )
+        self._map_widget.set_grid_data(preview_grid, result.volume_info, result.files)
+        self._map_widget.set_preview_mode(True, banner)
+        self._legend_panel.update_groups(result.files, result.volume_info.free_bytes)
+        self._bottom_tabs.set_files(result.files)
+        self._status_lbl.setText(
+            f"Önizleme Modu (Salt Okunur): {result.moved_operations:,} taşıma · "
+            f"Parçalı: {result.fragmented_before:,} -> {result.fragmented_after:,}"
+        )
+        self._telemetry_lbl.setText(
+            f"Hesaplama: {result.elapsed_seconds:.2f} sn · Hata/Engel: {result.error_count:,}"
+        )
+
+    def _exit_preview_view(self, clear_cache: bool = False) -> None:
+        was_active = self._preview_active
+        self._preview_active = False
+        self._preview_btn.setChecked(False)
+        self._preview_btn.setText("Önizleme")
+        self._map_widget.set_preview_mode(False)
+        if clear_cache:
+            self._preview_result = None
+            self._preview_grid = None
+        if was_active and self._backend is not None and self._backend.volume_info is not None and self._grid is not None:
+            vi = self._backend.volume_info
+            self._map_widget.set_grid_data(self._grid, vi, self._backend.files)
+            self._legend_panel.update_groups(self._backend.files, vi.free_bytes)
+            self._bottom_tabs.set_files(self._backend.files)
+            frag_count = sum(1 for f in self._backend.files if f.is_fragmented)
+            self._status_lbl.setText(
+                f"Gerçek disk haritasına dönüldü: {vi.drive_letter} · "
+                f"{len(self._backend.files):,} dosya · {frag_count:,} parçalı"
+            )
+            self._telemetry_lbl.setText(
+                f"Boş: {format_bytes(vi.free_bytes)} / {format_bytes(vi.total_bytes)}"
+            )
 
     def _on_defrag_selected(self, file_ids: list[int]) -> None:
         if self._backend is None:
@@ -828,9 +1024,11 @@ class MainWindow(QMainWindow):
             return
         if self._defrag_worker and self._defrag_worker.isRunning():
             return
+        self._exit_preview_view(clear_cache=True)
 
         self._scan_btn.setEnabled(False)
         self._defrag_btn.setEnabled(False)
+        self._preview_btn.setEnabled(False)
         self._defrag_mode_combo.setEnabled(False)
         self._pause_btn.setEnabled(True)
         self._stop_btn.setEnabled(True)
@@ -887,6 +1085,7 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
+        self._exit_preview_view(clear_cache=True)
         self.stop_active_jobs()
         ok, detail = self._backend.empty_recycle_bin()
         self._log(detail)
@@ -904,7 +1103,11 @@ class MainWindow(QMainWindow):
     def _on_worker_failed(self, err: str) -> None:
         self._progress_bar.setVisible(False)
         self._scan_btn.setEnabled(True)
-        self._defrag_btn.setEnabled(self._backend is not None and self._backend.volume_info is not None)
+        has_vol = self._backend is not None and self._backend.volume_info is not None
+        self._defrag_btn.setEnabled(has_vol)
+        self._preview_btn.setEnabled(has_vol)
+        self._preview_btn.setChecked(False)
+        self._defrag_mode_combo.setEnabled(True)
         self._pause_btn.setEnabled(False)
         self._stop_btn.setEnabled(False)
         self._status_lbl.setText(f"Hata: {err}")
@@ -915,6 +1118,9 @@ class MainWindow(QMainWindow):
         if self._scan_worker and self._scan_worker.isRunning():
             self._scan_worker.cancel_event.set()
             self._scan_worker.wait(2000)
+        if self._preview_worker and self._preview_worker.isRunning():
+            self._preview_worker.cancel()
+            self._preview_worker.wait(2000)
         if self._defrag_worker and self._defrag_worker.isRunning():
             self._defrag_worker.cancel()
             self._defrag_worker.wait(2000)
@@ -929,6 +1135,11 @@ class MainWindow(QMainWindow):
         self._stop_btn.setEnabled(False)
         self._pause_btn.setEnabled(False)
         self._scan_btn.setEnabled(True)
+        has_vol = self._backend is not None and self._backend.volume_info is not None
+        self._defrag_btn.setEnabled(has_vol)
+        self._preview_btn.setEnabled(has_vol)
+        if not self._preview_active:
+            self._preview_btn.setChecked(False)
         self._defrag_mode_combo.setEnabled(True)
 
     def closeEvent(self, event) -> None:  # noqa: N802

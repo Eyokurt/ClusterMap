@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import os
 import random
 import threading
@@ -974,3 +975,294 @@ class WindowsNtfsBackend(DiskBackend):
         if ok:
             return (True, f"{self._drive_letter} çöp kutusu başarıyla boşaltıldı.")
         return (False, f"Çöp kutusu boşaltılamadı (HRESULT: {hr}).")
+
+
+def _set_bitmap_bits(bm: bytearray, start: int, length: int, value: int) -> None:
+    """Set or clear [start, start + length) bits in a little-endian packed NTFS bitmap."""
+    if length <= 0 or start < 0:
+        return
+    end = start + length
+    b0 = start >> 3
+    bit0 = start & 7
+    last = end - 1
+    b1 = last >> 3
+    bit1 = last & 7
+
+    if b0 == b1:
+        mask = ((1 << length) - 1) << bit0
+        if value:
+            bm[b0] |= mask
+        else:
+            bm[b0] &= ~mask & 0xFF
+        return
+
+    head_mask = (0xFF << bit0) & 0xFF
+    tail_mask = (1 << (bit1 + 1)) - 1
+    mid_s = b0 + 1
+    mid_e = b1
+    mid_n = mid_e - mid_s
+
+    if value:
+        bm[b0] |= head_mask
+        if mid_n > 0:
+            bm[mid_s:mid_e] = b"\xff" * mid_n
+        bm[b1] |= tail_mask
+    else:
+        bm[b0] &= ~head_mask & 0xFF
+        if mid_n > 0:
+            bm[mid_s:mid_e] = b"\x00" * mid_n
+        bm[b1] &= ~tail_mask & 0xFF
+
+
+def _range_has_set_bits(bm: bytearray, start: int, length: int) -> bool:
+    """Return True if any bit in [start, start + length) is set in `bm`."""
+    if length <= 0 or start < 0:
+        return False
+    end = start + length
+    b0 = start >> 3
+    bit0 = start & 7
+    last = end - 1
+    b1 = last >> 3
+    bit1 = last & 7
+
+    if b0 == b1:
+        mask = ((1 << length) - 1) << bit0
+        return (bm[b0] & mask) != 0
+
+    head_mask = (0xFF << bit0) & 0xFF
+    if (bm[b0] & head_mask) != 0:
+        return True
+    tail_mask = (1 << (bit1 + 1)) - 1
+    if (bm[b1] & tail_mask) != 0:
+        return True
+    mid_s = b0 + 1
+    mid_e = b1
+    mid_n = mid_e - mid_s
+    return mid_n > 0 and bm.count(0, mid_s, mid_e) != mid_n
+
+
+def clone_files_snapshot(files: list[FileEntry]) -> list[FileEntry]:
+    """Deep-copy FileEntry list without dataclass reflection overhead."""
+    return [
+        FileEntry(
+            file_id=f.file_id,
+            path=f.path,
+            name=f.name,
+            size_bytes=f.size_bytes,
+            cluster_count=f.cluster_count,
+            extents=[Extent(e.vcn, e.lcn, e.length) for e in f.extents],
+            group=f.group,
+            is_locked=f.is_locked,
+            is_system=f.is_system,
+            lock_reason=f.lock_reason,
+        )
+        for f in files
+    ]
+
+
+class DryRunBackend(DiskBackend):
+    """Bit-exact, zero-I/O in-memory DiskBackend snapshot for exact optimization previews."""
+
+    def __init__(
+        self,
+        source_vinfo: VolumeInfo,
+        source_files: list[FileEntry],
+        source_bitmap_bytes: bytes,
+        enforce_mft_zone: bool = True,
+    ) -> None:
+        self._volume_info: VolumeInfo = replace(source_vinfo)
+        self._files: list[FileEntry] = clone_files_snapshot(source_files)
+        self._problematic: list[ProblematicFile] = []
+        self._enforce_mft_zone = enforce_mft_zone
+        self._lock = threading.Lock()
+        needed_bytes = (max(0, source_vinfo.total_clusters) + 7) // 8
+        self._bitmap = bytearray(source_bitmap_bytes)
+        if len(self._bitmap) < needed_bytes:
+            self._bitmap.extend(b"\x00" * (needed_bytes - len(self._bitmap)))
+
+    @property
+    def volume_info(self) -> VolumeInfo:
+        return self._volume_info
+
+    @property
+    def files(self) -> list[FileEntry]:
+        return self._files
+
+    @property
+    def problematic_files(self) -> list[ProblematicFile]:
+        return self._problematic
+
+    def scan(
+        self,
+        progress_cb: ScanProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> VolumeInfo:
+        return self._volume_info
+
+    def get_bitmap_bytes(self) -> bytes:
+        with self._lock:
+            return bytes(self._bitmap)
+
+    def _mft_zone_conflict(
+        self, file_entry: FileEntry, target_lcn: int, length: int
+    ) -> ProblematicFile | None:
+        if not self._enforce_mft_zone:
+            return None
+        total = self._volume_info.total_clusters
+        mz_s = self._volume_info.mft_zone_start
+        mz_e = self._volume_info.mft_zone_end
+        if 0 <= mz_s < mz_e <= total and (mz_e - mz_s) < (total // 2):
+            if target_lcn < mz_e and (target_lcn + length) > mz_s:
+                code_str, detail = win32_api.describe_win32_error(87)
+                return ProblematicFile(
+                    path=file_entry.path,
+                    size_bytes=file_entry.size_bytes,
+                    fragments=file_entry.fragment_count,
+                    win32_error=87,
+                    reason_code=code_str,
+                    reason_detail=f"Hedef $MFT bölgesi [{mz_s}, {mz_e}) ile çakışıyor: {detail}",
+                    lcn_start=target_lcn,
+                )
+        return None
+
+    def move_file_to_lcn(
+        self, file_entry: FileEntry, target_lcn: int
+    ) -> tuple[bool, ProblematicFile | None]:
+        with self._lock:
+            if file_entry.is_locked or file_entry.is_system:
+                err_code = 5 if file_entry.is_system else 32
+                code_str, detail = win32_api.describe_win32_error(err_code)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=err_code,
+                        reason_code=code_str,
+                        reason_detail=file_entry.lock_reason or detail,
+                        lcn_start=file_entry.start_lcn,
+                    ),
+                )
+
+            cl = file_entry.cluster_count
+            total = self._volume_info.total_clusters
+            if target_lcn < 0 or target_lcn + cl > total:
+                code_str, detail = win32_api.describe_win32_error(87)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=87,
+                        reason_code=code_str,
+                        reason_detail=detail,
+                        lcn_start=file_entry.start_lcn,
+                    ),
+                )
+
+            mft_err = self._mft_zone_conflict(file_entry, target_lcn, cl)
+            if mft_err is not None:
+                return (False, mft_err)
+
+            allocated_old = [
+                (e.lcn, e.length) for e in file_entry.extents if e.lcn >= 0 and e.length > 0
+            ]
+            for olcn, olen in allocated_old:
+                _set_bitmap_bits(self._bitmap, olcn, olen, 0)
+
+            if cl > 0 and _range_has_set_bits(self._bitmap, target_lcn, cl):
+                for olcn, olen in allocated_old:
+                    _set_bitmap_bits(self._bitmap, olcn, olen, 1)
+                code_str, detail = win32_api.describe_win32_error(183)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=183,
+                        reason_code=code_str,
+                        reason_detail=detail,
+                        lcn_start=target_lcn,
+                    ),
+                )
+
+            _set_bitmap_bits(self._bitmap, target_lcn, cl, 1)
+            file_entry.extents = [Extent(vcn=0, lcn=target_lcn, length=cl)]
+            return (True, None)
+
+    def move_file_vcn_slice(
+        self,
+        file_entry: FileEntry,
+        start_vcn: int,
+        cluster_count: int,
+        target_lcn: int,
+    ) -> tuple[bool, ProblematicFile | None]:
+        with self._lock:
+            if file_entry.is_locked or file_entry.is_system:
+                err_code = 5 if file_entry.is_system else 32
+                code_str, detail = win32_api.describe_win32_error(err_code)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=err_code,
+                        reason_code=code_str,
+                        reason_detail=file_entry.lock_reason or detail,
+                        lcn_start=file_entry.start_lcn,
+                    ),
+                )
+
+            total = self._volume_info.total_clusters
+            if cluster_count <= 0 or target_lcn < 0 or target_lcn + cluster_count > total:
+                code_str, detail = win32_api.describe_win32_error(87)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=87,
+                        reason_code=code_str,
+                        reason_detail=detail,
+                        lcn_start=target_lcn,
+                    ),
+                )
+
+            mft_err = self._mft_zone_conflict(file_entry, target_lcn, cluster_count)
+            if mft_err is not None:
+                return (False, mft_err)
+
+            old_segs = extract_vcn_slice_lcns(file_entry.extents, start_vcn, cluster_count)
+            for olcn, olen in old_segs:
+                _set_bitmap_bits(self._bitmap, olcn, olen, 0)
+
+            if _range_has_set_bits(self._bitmap, target_lcn, cluster_count):
+                for olcn, olen in old_segs:
+                    _set_bitmap_bits(self._bitmap, olcn, olen, 1)
+                code_str, detail = win32_api.describe_win32_error(183)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=183,
+                        reason_code=code_str,
+                        reason_detail=detail,
+                        lcn_start=target_lcn,
+                    ),
+                )
+
+            _set_bitmap_bits(self._bitmap, target_lcn, cluster_count, 1)
+            file_entry.extents = apply_slice_move_to_extents(
+                file_entry.extents, start_vcn, cluster_count, target_lcn
+            )
+            return (True, None)
+
+    def measure_read_speed(self, file_entry: FileEntry) -> float | None:
+        return None

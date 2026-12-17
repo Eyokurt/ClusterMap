@@ -14,7 +14,8 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 from clustermap import win32_api
-from clustermap.disk_backend import DiskBackend, SimulatedHddBackend
+from clustermap.disk_backend import DiskBackend, DryRunBackend, SimulatedHddBackend
+from clustermap.map_projection import DiskMapGrid
 from clustermap.session_log import get_session_logger
 from clustermap.models import (
     OPTIMAL_ZONE_ORDER,
@@ -25,6 +26,7 @@ from clustermap.models import (
     FileGroup,
     MoveMode,
     MoveOperationReport,
+    OptimizationPreviewResult,
     ProblematicFile,
     VolumeInfo,
     extract_vcn_slice_lcns,
@@ -830,6 +832,7 @@ class DefragExecutor:
         pause_event: threading.Event | None = None,
         cancel_event: threading.Event | None = None,
         clusters_per_row: int = 0,
+        log_enabled: bool = True,
     ) -> tuple[int, list[ProblematicFile]]:
         vinfo = self.backend.volume_info
         if vinfo is None:
@@ -1009,73 +1012,168 @@ class DefragExecutor:
                     )
                 )
 
-        get_session_logger().info(
-            "FAST_DEFRAG",
-            f"Done moved={moved_count:,}/{total_files:,} bytes_gb={bytes_moved / (1024**3):.2f} errors={len(errors)}",
-        )
+        if log_enabled:
+            get_session_logger().info(
+                "FAST_DEFRAG",
+                f"Done moved={moved_count:,}/{total_files:,} bytes_gb={bytes_moved / (1024**3):.2f} errors={len(errors)}",
+            )
         return (moved_count, errors)
 
 
 class ExtentIndex:
-    """Fast sorted interval index of movable file extents for O(log N) overlap queries."""
+    """Chunked 2-level interval index for fast O(log N) overlap queries and O(sqrt N) updates."""
+
+    _BLOCK_SIZE = 1024
+    _SPLIT_THRESHOLD = 2048
+    _LARGE_EXTENT_LEN = 16_384
 
     def __init__(self, files: list[FileEntry]) -> None:
-        raw: list[tuple[int, int, FileEntry]] = []
-        max_len = 0
+        small_raw: list[tuple[int, int, FileEntry]] = []
+        self._large_items: dict[tuple[int, int], tuple[int, int, FileEntry]] = {}
+        small_max_len = 0
         for f in files:
             if f.is_locked or f.is_system:
                 continue
             for ext in f.extents:
                 if ext.lcn >= 0 and ext.length > 0:
-                    raw.append((ext.lcn, ext.lcn + ext.length, f))
-                    if ext.length > max_len:
-                        max_len = ext.length
-        raw.sort(key=lambda item: item[0])
-        self._items = raw
-        self._starts = [item[0] for item in raw]
-        self._max_len = max_len
+                    s = ext.lcn
+                    e = s + ext.length
+                    if ext.length >= self._LARGE_EXTENT_LEN:
+                        self._large_items[(s, f.file_id)] = (s, e, f)
+                    else:
+                        small_raw.append((s, e, f))
+                        if ext.length > small_max_len:
+                            small_max_len = ext.length
+
+        small_raw.sort(key=lambda item: item[0])
+        self._small_max_len = small_max_len
+        self._blocks: list[list[tuple[int, int, FileEntry]]] = []
+        self._block_starts: list[list[int]] = []
+        self._block_mins: list[int] = []
+        self._block_max_end: list[int] = []
+
+        for i in range(0, len(small_raw), self._BLOCK_SIZE):
+            blk = small_raw[i : i + self._BLOCK_SIZE]
+            self._blocks.append(blk)
+            self._block_starts.append([item[0] for item in blk])
+            self._block_mins.append(blk[0][0])
+            self._block_max_end.append(max(item[1] for item in blk))
+
+    def _recompute_block_meta(self, b: int) -> None:
+        blk = self._blocks[b]
+        if not blk:
+            self._blocks.pop(b)
+            self._block_starts.pop(b)
+            self._block_mins.pop(b)
+            self._block_max_end.pop(b)
+            return
+        self._block_mins[b] = self._block_starts[b][0]
+        self._block_max_end[b] = max(item[1] for item in blk)
 
     def remove_file(self, file_entry: FileEntry, extents: list[Extent]) -> None:
         fid = file_entry.file_id
         for ext in extents:
             if ext.lcn < 0 or ext.length <= 0:
                 continue
-            idx = bisect_left(self._starts, ext.lcn)
-            while idx < len(self._items) and self._starts[idx] == ext.lcn:
-                if self._items[idx][2].file_id == fid:
-                    self._items.pop(idx)
-                    self._starts.pop(idx)
+            if self._large_items.pop((ext.lcn, fid), None) is not None:
+                continue
+            if not self._blocks:
+                continue
+            b = max(0, bisect_left(self._block_mins, ext.lcn) - 1)
+            while b < len(self._blocks) and self._block_mins[b] <= ext.lcn:
+                starts = self._block_starts[b]
+                blk = self._blocks[b]
+                idx = bisect_left(starts, ext.lcn)
+                found = False
+                while idx < len(blk) and starts[idx] == ext.lcn:
+                    if blk[idx][2].file_id == fid:
+                        blk.pop(idx)
+                        starts.pop(idx)
+                        self._recompute_block_meta(b)
+                        found = True
+                        break
+                    idx += 1
+                if found:
                     break
-                idx += 1
+                b += 1
 
     def add_file(self, file_entry: FileEntry) -> None:
+        fid = file_entry.file_id
         for ext in file_entry.extents:
             if ext.lcn < 0 or ext.length <= 0:
                 continue
-            idx = bisect_left(self._starts, ext.lcn)
-            self._items.insert(idx, (ext.lcn, ext.lcn + ext.length, file_entry))
-            self._starts.insert(idx, ext.lcn)
-            if ext.length > self._max_len:
-                self._max_len = ext.length
+            s = ext.lcn
+            e = s + ext.length
+            if ext.length >= self._LARGE_EXTENT_LEN:
+                self._large_items[(s, fid)] = (s, e, file_entry)
+                continue
+            if ext.length > self._small_max_len:
+                self._small_max_len = ext.length
+            if not self._blocks:
+                self._blocks.append([(s, e, file_entry)])
+                self._block_starts.append([s])
+                self._block_mins.append(s)
+                self._block_max_end.append(e)
+                continue
+
+            b = max(0, bisect_left(self._block_mins, s) - 1)
+            if b + 1 < len(self._blocks) and s >= self._block_mins[b + 1]:
+                b += 1
+            blk = self._blocks[b]
+            starts = self._block_starts[b]
+            idx = bisect_left(starts, s)
+            blk.insert(idx, (s, e, file_entry))
+            starts.insert(idx, s)
+            if s < self._block_mins[b]:
+                self._block_mins[b] = s
+            if e > self._block_max_end[b]:
+                self._block_max_end[b] = e
+
+            if len(blk) >= self._SPLIT_THRESHOLD:
+                mid = len(blk) // 2
+                right_blk = blk[mid:]
+                right_starts = starts[mid:]
+                self._blocks[b] = blk[:mid]
+                self._block_starts[b] = starts[:mid]
+                self._blocks.insert(b + 1, right_blk)
+                self._block_starts.insert(b + 1, right_starts)
+                self._block_mins.insert(b + 1, right_starts[0])
+                self._block_max_end.insert(b + 1, max(item[1] for item in right_blk))
+                self._recompute_block_meta(b)
 
     def find_overlapping(
         self, win_start: int, win_end: int, exclude_id: int = -1
     ) -> list[FileEntry]:
         """Return deduplicated movable files overlapping [win_start, win_end)."""
-        if not self._items:
-            return []
-        min_start = win_start - self._max_len
-        idx = bisect_left(self._starts, win_end) - 1
         seen: set[int] = set()
         result: list[FileEntry] = []
-        while idx >= 0:
-            s, e, f = self._items[idx]
-            if s < min_start:
-                break
-            if e > win_start and f.file_id != exclude_id and f.file_id not in seen:
+
+        for s, e, f in self._large_items.values():
+            if s < win_end and e > win_start and f.file_id != exclude_id and f.file_id not in seen:
                 seen.add(f.file_id)
                 result.append(f)
-            idx -= 1
+
+        if not self._blocks:
+            return result
+
+        min_start = win_start - self._small_max_len
+        b = bisect_left(self._block_mins, win_end) - 1
+        while b >= 0:
+            if self._block_starts[b][-1] < min_start:
+                break
+            if self._block_max_end[b] > win_start:
+                blk = self._blocks[b]
+                starts = self._block_starts[b]
+                idx = bisect_left(starts, win_end) - 1
+                while idx >= 0:
+                    s, e, f = blk[idx]
+                    if s < min_start:
+                        break
+                    if e > win_start and f.file_id != exclude_id and f.file_id not in seen:
+                        seen.add(f.file_id)
+                        result.append(f)
+                    idx -= 1
+            b -= 1
         return result
 
 
@@ -1091,6 +1189,7 @@ class ZoneOptimizerExecutor:
         pause_event: threading.Event | None = None,
         cancel_event: threading.Event | None = None,
         clusters_per_row: int = 0,
+        log_enabled: bool = True,
     ) -> tuple[int, list[ProblematicFile]]:
         vinfo = self.backend.volume_info
         if vinfo is None:
@@ -1372,10 +1471,11 @@ class ZoneOptimizerExecutor:
                     )
                 )
 
-        get_session_logger().info(
-            "ZONE_OPT",
-            f"Done moved={moved_count:,}/{total_files:,} bytes_gb={bytes_moved / (1024**3):.2f} errors={len(errors)}",
-        )
+        if log_enabled:
+            get_session_logger().info(
+                "ZONE_OPT",
+                f"Done moved={moved_count:,}/{total_files:,} bytes_gb={bytes_moved / (1024**3):.2f} errors={len(errors)}",
+            )
         return (moved_count, errors)
 
     @staticmethod
@@ -1772,6 +1872,7 @@ class SmartThreePhaseOptimizer:
         cancel_event: threading.Event | None = None,
         clusters_per_row: int = 0,
         slice_clusters_override: int | None = None,
+        log_enabled: bool = True,
     ) -> tuple[int, list[ProblematicFile]]:
         vinfo = self.backend.volume_info
         if vinfo is None:
@@ -1871,14 +1972,15 @@ class SmartThreePhaseOptimizer:
         slog = get_session_logger()
         obs_clusters = sum(e - s for s, e in locked_intervals)
         max_gap_cl = max((e - s for s, e in free_idx.intervals), default=0)
-        slog.info(
-            "3PHASE_PLAN",
-            f"Drive={vinfo.drive_letter} total_cl={total_clusters:,} slice_cl={slice_clusters:,} "
-            f"large_thresh={large_thresh_bytes // (1024*1024)}MB large_files={len(large_files):,} "
-            f"small_files={len(small_files):,} small_evac={len(small_to_evac):,} "
-            f"big_zone_end={big_zone_end:,} locked_iv={len(locked_intervals):,} (obs_cl={obs_clusters:,}) "
-            f"free_gaps={len(free_idx.intervals):,} max_gap_cl={max_gap_cl:,}",
-        )
+        if log_enabled:
+            slog.info(
+                "3PHASE_PLAN",
+                f"Drive={vinfo.drive_letter} total_cl={total_clusters:,} slice_cl={slice_clusters:,} "
+                f"large_thresh={large_thresh_bytes // (1024*1024)}MB large_files={len(large_files):,} "
+                f"small_files={len(small_files):,} small_evac={len(small_to_evac):,} "
+                f"big_zone_end={big_zone_end:,} locked_iv={len(locked_intervals):,} (obs_cl={obs_clusters:,}) "
+                f"free_gaps={len(free_idx.intervals):,} max_gap_cl={max_gap_cl:,}",
+            )
 
         t_start = time.perf_counter()
         last_log_ts = t_start
@@ -1952,7 +2054,8 @@ class SmartThreePhaseOptimizer:
 
         # --- PHASE 1: Evacuate small files from outer zone to inner free space ---
         phase1 = "Faz 1/3 · Küçükler Uzak Boşluğa Taşınıyor"
-        slog.info("3PHASE_P1", f"Start small_to_evac={len(small_to_evac):,}")
+        if log_enabled:
+            slog.info("3PHASE_P1", f"Start small_to_evac={len(small_to_evac):,}")
         p1_moved = 0
         for f in small_to_evac:
             if check_pause_cancel(f.path, f.start_lcn, phase1):
@@ -1986,14 +2089,17 @@ class SmartThreePhaseOptimizer:
             processed_steps += 1
             emit_prog(f.path, f.start_lcn, -1, phase1)
 
-        slog.info("3PHASE_P1", f"End moved={p1_moved:,}/{len(small_to_evac):,} errors={len(errors)} disc={disconnected}")
+        if log_enabled:
+            slog.info("3PHASE_P1", f"End moved={p1_moved:,}/{len(small_to_evac):,} errors={len(errors)} disc={disconnected}")
         if disconnected or (cancel_event and cancel_event.is_set()):
-            slog.log_layout_summary("POST_3PHASE_ABORT", self.backend.files, total_clusters)
+            if log_enabled:
+                slog.log_layout_summary("POST_3PHASE_ABORT", self.backend.files, total_clusters)
             return (moved_count, errors)
 
         # --- PHASE 2: Pack large top-level folders/files contiguously at outer tracks via 64 MB slices ---
         phase2 = "Faz 2/3 · Büyük Üst Klasörler Dış Halkaya Yazılıyor"
-        slog.info("3PHASE_P2", f"Start large_files={len(large_files):,} free_gaps={len(free_idx.intervals):,}")
+        if log_enabled:
+            slog.info("3PHASE_P2", f"Start large_files={len(large_files):,} free_gaps={len(free_idx.intervals):,}")
         cursor = 0
         prev_top_folder: str | None = None
         suffix_large = [0] * (len(large_files) + 1)
@@ -2015,11 +2121,12 @@ class SmartThreePhaseOptimizer:
                     if next_row + suffix_large[idx] <= total_clusters:
                         cursor = next_row
                 top_cl = top_folder_clusters.get(file_top[f.file_id], f.cluster_count)
-                slog.info(
-                    "3PHASE_P2_FOLDER",
-                    f"Folder={cur_top} weight_gb={(top_cl * bpc) / (1024**3):.2f} cursor={cursor:,} "
-                    f"zone={(cursor / max(1, total_clusters)) * 100:.1f}%",
-                )
+                if log_enabled:
+                    slog.info(
+                        "3PHASE_P2_FOLDER",
+                        f"Folder={cur_top} weight_gb={(top_cl * bpc) / (1024**3):.2f} cursor={cursor:,} "
+                        f"zone={(cursor / max(1, total_clusters)) * 100:.1f}%",
+                    )
             prev_top_folder = cur_top
 
             spans = get_allocated_vcn_spans(f.extents)
@@ -2055,10 +2162,11 @@ class SmartThreePhaseOptimizer:
                                 min_len=1, forbidden_range=(0, cursor)
                             )
                             if gap_s < 0 or gap_l <= 0:
-                                slog.info(
-                                    "3PHASE_P2_NOSPACE",
-                                    f"Abort file={f.name} vcn={vcn} cursor={cursor:,} free_gaps={len(free_idx.intervals)}",
-                                )
+                                if log_enabled:
+                                    slog.info(
+                                        "3PHASE_P2_NOSPACE",
+                                        f"Abort file={f.name} vcn={vcn} cursor={cursor:,} free_gaps={len(free_idx.intervals)}",
+                                    )
                                 file_aborted = True
                                 break
                             win_start = gap_s
@@ -2182,10 +2290,11 @@ class SmartThreePhaseOptimizer:
                             now_ts = time.perf_counter()
                             if now_ts - last_log_ts >= 5.0:
                                 last_log_ts = now_ts
-                                slog.info(
-                                    "3PHASE_P2_TICK",
-                                    f"file={f.name} cursor={win_end:,} moved_gb={bytes_moved / (1024**3):.2f} errors={len(errors)}",
-                                )
+                                if log_enabled:
+                                    slog.info(
+                                        "3PHASE_P2_TICK",
+                                        f"file={f.name} cursor={win_end:,} moved_gb={bytes_moved / (1024**3):.2f} errors={len(errors)}",
+                                    )
                             vcn += chunk_len
                             cursor = max(cursor, win_end)
                             slice_done = True
@@ -2215,14 +2324,17 @@ class SmartThreePhaseOptimizer:
             if disconnected or (cancel_event and cancel_event.is_set()):
                 break
 
-        slog.info("3PHASE_P2", f"End cursor={cursor:,} moved_total={moved_count:,} errors={len(errors)} disc={disconnected}")
+        if log_enabled:
+            slog.info("3PHASE_P2", f"End cursor={cursor:,} moved_total={moved_count:,} errors={len(errors)} disc={disconnected}")
         if disconnected or (cancel_event and cancel_event.is_set()):
-            slog.log_layout_summary("POST_3PHASE_ABORT", self.backend.files, total_clusters)
+            if log_enabled:
+                slog.log_layout_summary("POST_3PHASE_ABORT", self.backend.files, total_clusters)
             return (moved_count, errors)
 
         # --- PHASE 3: Compact small top-level folders in TreeSize order in inner zone ---
         phase3 = "Faz 3/3 · Küçük Üst Klasörler Boyut Sırasıyla İç Bölgeye Diziliyor"
-        slog.info("3PHASE_P3", f"Start small_files={len(small_files):,} cursor={cursor:,}")
+        if log_enabled:
+            slog.info("3PHASE_P3", f"Start small_files={len(small_files):,} cursor={cursor:,}")
         suffix_small = [0] * (len(small_files) + 1)
         for i in range(len(small_files) - 1, -1, -1):
             suffix_small[i] = suffix_small[i + 1] + small_files[i].cluster_count
@@ -2414,13 +2526,172 @@ class SmartThreePhaseOptimizer:
                     emit_prog(f.path, f.start_lcn, -1, phase3)
 
         err_summary = dict(Counter(e.reason_code for e in errors).most_common(8))
-        slog.info(
-            "3PHASE_DONE",
-            f"moved={moved_count:,} bytes_gb={bytes_moved / (1024**3):.2f} "
-            f"errors={len(errors):,} breakdown={err_summary} elapsed={time.perf_counter() - t_start:.2f}s",
-        )
-        slog.log_layout_summary("POST_3PHASE", self.backend.files, total_clusters)
+        if log_enabled:
+            slog.info(
+                "3PHASE_DONE",
+                f"moved={moved_count:,} bytes_gb={bytes_moved / (1024**3):.2f} "
+                f"errors={len(errors):,} breakdown={err_summary} elapsed={time.perf_counter() - t_start:.2f}s",
+            )
+            slog.log_layout_summary("POST_3PHASE", self.backend.files, total_clusters)
         return (moved_count, errors)
+
+
+def run_optimization_preview(
+    source_vinfo: VolumeInfo,
+    source_files: list[FileEntry],
+    source_bitmap_bytes: bytes,
+    mode: DefragMode,
+    cols: int,
+    clusters_per_row: int = 0,
+    enforce_mft_zone: bool = True,
+    progress_cb: Callable[[int, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    slice_clusters_override: int | None = None,
+) -> tuple[OptimizationPreviewResult, DiskMapGrid | None]:
+    """Run the exact selected optimizer on a zero-I/O DryRunBackend snapshot."""
+    t0 = time.perf_counter()
+    if progress_cb:
+        progress_cb(5, "Disk anlık görüntüsü hazırlanıyor...")
+
+    dry = DryRunBackend(
+        source_vinfo=source_vinfo,
+        source_files=source_files,
+        source_bitmap_bytes=source_bitmap_bytes,
+        enforce_mft_zone=enforce_mft_zone,
+    )
+    frag_before = sum(
+        1
+        for f in dry.files
+        if f.is_fragmented and not f.is_locked and not f.is_system and not is_recycle_bin_path(f.path)
+    )
+
+    last_emit = [0.0]
+
+    def on_engine_prog(p: DefragProgress) -> None:
+        if not progress_cb:
+            return
+        now = time.perf_counter()
+        if now - last_emit[0] < 0.12:
+            return
+        last_emit[0] = now
+        if p.total_bytes_to_move > 0:
+            frac = min(1.0, p.bytes_moved / p.total_bytes_to_move)
+        else:
+            frac = min(1.0, p.processed_files / max(1, p.total_files))
+        pct = 10 + int(frac * 78)
+        phase = p.phase_label or "Önizleme hesaplanıyor"
+        fname = os.path.basename(p.current_file) if p.current_file else ""
+        progress_cb(pct, f"{phase}: {fname}" if fname else phase)
+
+    if mode == DefragMode.SMART_3PHASE:
+        moved, errs = SmartThreePhaseOptimizer(dry).run(
+            progress_cb=on_engine_prog,
+            cancel_event=cancel_event,
+            clusters_per_row=clusters_per_row,
+            slice_clusters_override=slice_clusters_override,
+            log_enabled=False,
+        )
+    elif mode == DefragMode.ZONE_PACK_GROUPS:
+        moved, errs = ZoneOptimizerExecutor(dry).run(
+            progress_cb=on_engine_prog,
+            cancel_event=cancel_event,
+            clusters_per_row=clusters_per_row,
+            log_enabled=False,
+        )
+    else:
+        moved, errs = DefragExecutor(dry).run(
+            progress_cb=on_engine_prog,
+            cancel_event=cancel_event,
+            clusters_per_row=clusters_per_row,
+            log_enabled=False,
+        )
+
+    cancelled = bool(cancel_event and cancel_event.is_set())
+    final_bm = dry.get_bitmap_bytes()
+    frag_after = sum(
+        1
+        for f in dry.files
+        if f.is_fragmented and not f.is_locked and not f.is_system and not is_recycle_bin_path(f.path)
+    )
+
+    preview_grid: DiskMapGrid | None = None
+    if not cancelled:
+        if progress_cb:
+            progress_cb(92, "Önizleme haritası oluşturuluyor...")
+        preview_grid = DiskMapGrid(total_clusters=source_vinfo.total_clusters, cols=cols)
+        preview_grid.update_from_bitmap(final_bm)
+        preview_grid.project_files(dry.files)
+
+    elapsed = time.perf_counter() - t0
+    if not cancelled:
+        get_session_logger().info(
+            "PREVIEW",
+            f"mode={mode.value} cols={cols} moved={moved:,} errors={len(errs):,} "
+            f"frag={frag_before:,}->{frag_after:,} elapsed={elapsed:.2f}s",
+        )
+
+    result = OptimizationPreviewResult(
+        mode=mode,
+        cols=cols,
+        volume_info=dry.volume_info,
+        files=dry.files,
+        bitmap_bytes=final_bm,
+        moved_operations=moved,
+        error_count=len(errs),
+        fragmented_before=frag_before,
+        fragmented_after=frag_after,
+        elapsed_seconds=elapsed,
+        cancelled=cancelled,
+    )
+    return (result, preview_grid)
+
+
+class PreviewWorker(QThread):
+    """Background worker that computes an exact, zero-I/O optimization preview."""
+
+    progress = Signal(int, str)
+    finished_preview = Signal(object, object)  # (OptimizationPreviewResult, DiskMapGrid | None)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        source_vinfo: VolumeInfo,
+        source_files: list[FileEntry],
+        source_bitmap_bytes: bytes,
+        mode: DefragMode,
+        cols: int,
+        clusters_per_row: int = 0,
+        enforce_mft_zone: bool = True,
+    ) -> None:
+        super().__init__()
+        self.source_vinfo = source_vinfo
+        self.source_files = source_files
+        self.source_bitmap_bytes = source_bitmap_bytes
+        self.mode = mode
+        self.cols = cols
+        self.clusters_per_row = clusters_per_row
+        self.enforce_mft_zone = enforce_mft_zone
+        self.cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            result, grid = run_optimization_preview(
+                source_vinfo=self.source_vinfo,
+                source_files=self.source_files,
+                source_bitmap_bytes=self.source_bitmap_bytes,
+                mode=self.mode,
+                cols=self.cols,
+                clusters_per_row=self.clusters_per_row,
+                enforce_mft_zone=self.enforce_mft_zone,
+                progress_cb=lambda pct, msg: self.progress.emit(pct, msg),
+                cancel_event=self.cancel_event,
+            )
+            self.finished_preview.emit(result, grid)
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class ScanWorker(QThread):

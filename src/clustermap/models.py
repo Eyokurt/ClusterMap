@@ -588,3 +588,20 @@ class DefragProgress:
     moved_file: FileEntry | None = None
     old_extents: list[Extent] | None = None
     phase_label: str = ""
+
+
+@dataclass(slots=True)
+class OptimizationPreviewResult:
+    """Result of an exact, zero-I/O dry-run optimization preview."""
+
+    mode: DefragMode
+    cols: int
+    volume_info: VolumeInfo
+    files: list[FileEntry]
+    bitmap_bytes: bytes
+    moved_operations: int
+    error_count: int
+    fragmented_before: int
+    fragmented_after: int
+    elapsed_seconds: float
+    cancelled: bool = False

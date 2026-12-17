@@ -96,6 +96,10 @@ class DiskMapWidget(QWidget):
         self._ghost_clusters: int = 0
         self._ghost_estimate: PlacementSpeedEstimate | None = None
 
+        # Optimization preview mode (read-only)
+        self._preview_mode: bool = False
+        self._preview_banner_text: str = ""
+
     def set_speed_model(self, model: HddSpeedModel) -> None:
         self._speed_model = model
 
@@ -125,6 +129,17 @@ class DiskMapWidget(QWidget):
 
     def set_selected_files(self, files: list[FileEntry]) -> None:
         self._selected_files = list(files)
+        self.update()
+
+    def set_preview_mode(self, active: bool, banner_text: str = "") -> None:
+        self._preview_mode = active
+        self._preview_banner_text = banner_text
+        if active:
+            self._ghost_payload = None
+            self._ghost_files = []
+            self._ghost_clusters = 0
+            self._ghost_estimate = None
+            self._drag_candidate_file = None
         self.update()
 
     def set_active_transfer(
@@ -315,8 +330,33 @@ class DiskMapWidget(QWidget):
         painter.restore()
 
         # Canvas border
-        painter.setPen(QPen(QColor(BORDER_SUBTLE), 1))
-        painter.drawRect(cr)
+        if self._preview_mode:
+            painter.setPen(QPen(QColor(ACCENT), 2))
+            painter.drawRect(cr)
+            self._draw_preview_banner(painter, cr)
+        else:
+            painter.setPen(QPen(QColor(BORDER_SUBTLE), 1))
+            painter.drawRect(cr)
+
+    def _draw_preview_banner(self, painter: QPainter, cr: QRectF) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        text = self._preview_banner_text or "ÖNİZLEME MODU — DİSK DEĞİŞTİRİLMEDİ"
+        font = painter.font()
+        font.setFamily("Consolas")
+        font.setPointSize(9)
+        font.setBold(True)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        pill_w = min(cr.width() - 20.0, fm.horizontalAdvance(text) + 22.0)
+        pill_h = 26.0
+        pill_rect = QRectF(cr.right() - pill_w - 10.0, cr.top() + 10.0, pill_w, pill_h)
+        painter.setPen(QPen(QColor(ACCENT), 1.4))
+        painter.setBrush(QBrush(QColor(12, 15, 20, 232)))
+        painter.drawRoundedRect(pill_rect, 4.0, 4.0)
+        painter.setPen(QColor("#e6edf5"))
+        painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, text)
+        painter.restore()
 
     def _draw_top_ruler(self, painter: QPainter, cr: QRectF, ir: QRectF) -> None:
         assert self._grid is not None
@@ -662,7 +702,8 @@ class DiskMapWidget(QWidget):
 
         # Initiate internal map drag if user drags a movable file cell
         if (
-            (event.buttons() & Qt.MouseButton.LeftButton)
+            not self._preview_mode
+            and (event.buttons() & Qt.MouseButton.LeftButton)
             and self._drag_candidate_file is not None
             and (event.pos() - self._drag_start_pos).manhattanLength() >= 10
         ):
@@ -724,7 +765,7 @@ class DiskMapWidget(QWidget):
         return (payload, files)
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if self._grid is None or self._volume_info is None:
+        if self._preview_mode or self._grid is None or self._volume_info is None:
             event.ignore()
             return
         parsed = self._parse_mime(event.mimeData())
