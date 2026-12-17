@@ -19,7 +19,9 @@ from clustermap.models import (
     FileGroup,
     ProblematicFile,
     VolumeInfo,
+    apply_slice_move_to_extents,
     classify_file,
+    extract_vcn_slice_lcns,
     is_recycle_bin_path,
 )
 from clustermap.speed_model import HddSpeedModel
@@ -62,6 +64,18 @@ class DiskBackend(ABC):
         self, file_entry: FileEntry, target_lcn: int
     ) -> tuple[bool, ProblematicFile | None]:
         ...
+
+    def move_file_vcn_slice(
+        self,
+        file_entry: FileEntry,
+        start_vcn: int,
+        cluster_count: int,
+        target_lcn: int,
+    ) -> tuple[bool, ProblematicFile | None]:
+        """Move a single VCN slice [start_vcn, start_vcn + cluster_count) to target_lcn."""
+        if start_vcn == 0 and cluster_count == file_entry.cluster_count:
+            return self.move_file_to_lcn(file_entry, target_lcn)
+        return (False, None)
 
     @abstractmethod
     def measure_read_speed(self, file_entry: FileEntry) -> float | None:
@@ -411,6 +425,100 @@ class SimulatedHddBackend(DiskBackend):
             file_entry.extents = [Extent(vcn=0, lcn=target_lcn, length=cl)]
             return (True, None)
 
+    def move_file_vcn_slice(
+        self,
+        file_entry: FileEntry,
+        start_vcn: int,
+        cluster_count: int,
+        target_lcn: int,
+    ) -> tuple[bool, ProblematicFile | None]:
+        with self._lock:
+            if file_entry.is_locked or file_entry.is_system:
+                err_code = 5 if file_entry.is_system else 32
+                code_str, detail = win32_api.describe_win32_error(err_code)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=err_code,
+                        reason_code=code_str,
+                        reason_detail=file_entry.lock_reason or detail,
+                        lcn_start=file_entry.start_lcn,
+                    ),
+                )
+
+            if cluster_count <= 0 or target_lcn < 0 or target_lcn + cluster_count > self._total_clusters:
+                code_str, detail = win32_api.describe_win32_error(87)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=87,
+                        reason_code=code_str,
+                        reason_detail=detail,
+                        lcn_start=target_lcn,
+                    ),
+                )
+
+            old_segs = extract_vcn_slice_lcns(file_entry.extents, start_vcn, cluster_count)
+            old_set_ranges = old_segs
+
+            # Check collision against other files AND against own clusters outside this VCN slice
+            target_owners = self._owner[target_lcn : target_lcn + cluster_count]
+            other_blocking = target_owners[(target_owners != -1) & (target_owners != file_entry.file_id)]
+            if len(other_blocking) > 0:
+                code_str, detail = win32_api.describe_win32_error(183)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=183,
+                        reason_code=code_str,
+                        reason_detail=detail,
+                        lcn_start=target_lcn,
+                    ),
+                )
+
+            # Check if target overlaps any cluster of THIS file outside the slice being moved
+            if np.any(target_owners == file_entry.file_id):
+                # Temporarily check by masking out old_segs
+                for olcn, olen in old_set_ranges:
+                    self._owner[olcn : olcn + olen] = -1
+                self_overlap = np.any(self._owner[target_lcn : target_lcn + cluster_count] == file_entry.file_id)
+                for olcn, olen in old_set_ranges:
+                    self._owner[olcn : olcn + olen] = file_entry.file_id
+                if self_overlap:
+                    code_str, detail = win32_api.describe_win32_error(183)
+                    return (
+                        False,
+                        ProblematicFile(
+                            path=file_entry.path,
+                            size_bytes=file_entry.size_bytes,
+                            fragments=file_entry.fragment_count,
+                            win32_error=183,
+                            reason_code=code_str,
+                            reason_detail="Hedef bölge dosyanın kendi başka bir dilimiyle çakışıyor.",
+                            lcn_start=target_lcn,
+                        ),
+                    )
+
+            for olcn, olen in old_set_ranges:
+                self._bitmap[olcn : olcn + olen] = 0
+                self._owner[olcn : olcn + olen] = -1
+
+            self._bitmap[target_lcn : target_lcn + cluster_count] = 1
+            self._owner[target_lcn : target_lcn + cluster_count] = file_entry.file_id
+            file_entry.extents = apply_slice_move_to_extents(
+                file_entry.extents, start_vcn, cluster_count, target_lcn
+            )
+            return (True, None)
+
     def measure_read_speed(self, file_entry: FileEntry) -> float | None:
         if not self._volume_info:
             return None
@@ -720,6 +828,41 @@ class WindowsNtfsBackend(DiskBackend):
             new_extents, q_err = win32_api.get_file_extents(file_entry.path)
             if q_err is None and new_extents:
                 file_entry.extents = new_extents
+            return (True, None)
+
+    def move_file_vcn_slice(
+        self,
+        file_entry: FileEntry,
+        start_vcn: int,
+        cluster_count: int,
+        target_lcn: int,
+    ) -> tuple[bool, ProblematicFile | None]:
+        with self._vol_lock:
+            handle = self._ensure_handle()
+            ok, err = win32_api.move_file_extents(
+                handle,
+                file_entry.path,
+                starting_vcn=start_vcn,
+                target_lcn=target_lcn,
+                cluster_count=cluster_count,
+            )
+            if not ok:
+                code_str, detail = win32_api.describe_win32_error(err)
+                return (
+                    False,
+                    ProblematicFile(
+                        path=file_entry.path,
+                        size_bytes=file_entry.size_bytes,
+                        fragments=file_entry.fragment_count,
+                        win32_error=err,
+                        reason_code=code_str,
+                        reason_detail=detail,
+                        lcn_start=target_lcn,
+                    ),
+                )
+            file_entry.extents = apply_slice_move_to_extents(
+                file_entry.extents, start_vcn, cluster_count, target_lcn
+            )
             return (True, None)
 
     def measure_read_speed(self, file_entry: FileEntry) -> float | None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import os
 
 from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
 from PySide6.QtGui import QColor, QDrag
@@ -78,6 +79,8 @@ class BottomTabs(QTabWidget):
 
     files_selected = Signal(list)  # list[int] file_ids
     defrag_selected_requested = Signal(list)  # list[int] file_ids
+    pack_set_requested = Signal(list)  # list[int] file_ids
+    pack_folder_requested = Signal(str)  # folder path
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -101,13 +104,23 @@ class BottomTabs(QTabWidget):
         self._defrag_sel_btn = QPushButton("Seçileni Birleştir")
         self._defrag_sel_btn.clicked.connect(self._on_defrag_selected)
 
-        hint_lbl = QLabel("İpucu: Satırları tutup haritada istediğin satıra sürükleyebilirsin.")
-        hint_lbl.setObjectName("MutedLabel")
+        self._pack_set_btn = QPushButton("Seçili Seti Dış Halkaya Diz")
+        self._pack_set_btn.setToolTip(
+            "Seçili dosyaları (ör. 80+60+40 GB) 64 MB dilimler halinde dış hızlı halkaya art arda dizer"
+        )
+        self._pack_set_btn.clicked.connect(self._on_pack_set)
+
+        self._pack_folder_btn = QPushButton("Klasörü Birlikte Diz")
+        self._pack_folder_btn.setToolTip(
+            "Seçili dosyanın bulunduğu klasördeki tüm dosyaları dış halkaya art arda tek blok olarak dizer"
+        )
+        self._pack_folder_btn.clicked.connect(self._on_pack_folder)
 
         filter_row.addWidget(self._search_edit, 2)
         filter_row.addWidget(self._only_frag_cb)
         filter_row.addWidget(self._defrag_sel_btn)
-        filter_row.addWidget(hint_lbl)
+        filter_row.addWidget(self._pack_set_btn)
+        filter_row.addWidget(self._pack_folder_btn)
         ft_layout.addLayout(filter_row)
 
         self._file_table = _DraggableFileTable()
@@ -291,7 +304,7 @@ class BottomTabs(QTabWidget):
         if ids:
             self.files_selected.emit(ids)
 
-    def _on_defrag_selected(self) -> None:
+    def _selected_table_file_ids(self) -> list[int]:
         ids: list[int] = []
         for idx in self._file_table.selectionModel().selectedRows():
             item = self._file_table.item(idx.row(), 0)
@@ -299,5 +312,25 @@ class BottomTabs(QTabWidget):
                 fid = item.data(Qt.ItemDataRole.UserRole)
                 if fid is not None:
                     ids.append(int(fid))
+        return ids
+
+    def _on_defrag_selected(self) -> None:
+        ids = self._selected_table_file_ids()
         if ids:
             self.defrag_selected_requested.emit(ids)
+
+    def _on_pack_set(self) -> None:
+        ids = self._selected_table_file_ids()
+        if ids:
+            self.pack_set_requested.emit(ids)
+
+    def _on_pack_folder(self) -> None:
+        ids = self._selected_table_file_ids()
+        if not ids:
+            return
+        first = self._file_by_id.get(ids[0])
+        if first is None:
+            return
+        folder = os.path.dirname(first.path)
+        if folder:
+            self.pack_folder_requested.emit(folder)

@@ -24,6 +24,8 @@ from clustermap.models import (
     MoveOperationReport,
     ProblematicFile,
     VolumeInfo,
+    extract_vcn_slice_lcns,
+    get_overlapping_vcn_slices,
     is_recycle_bin_path,
 )
 from clustermap.speed_model import HddSpeedModel
@@ -353,6 +355,19 @@ class PlacementPlanner:
         if not movable:
             report.elapsed_seconds = time.perf_counter() - t0
             return report
+
+        total_bytes_req = sum(f.size_bytes for f in movable)
+        if mode == MoveMode.EVACUATE_AND_PLACE and (
+            total_bytes_req >= 64 * 1024 * 1024 or any(f.size_bytes >= 64 * 1024 * 1024 for f in movable)
+        ):
+            return SlidingWindowPlacer(self.backend, self.speed_model).place_set_contiguously(
+                label=label,
+                files_to_place=files_to_place,
+                target_lcn=target_lcn,
+                target_row=target_row,
+                target_col=target_col,
+                progress_cb=lambda p: progress_cb(f"{p.current_file}") if progress_cb else None,
+            )
 
         prev_snapshot = _snapshot_files(movable)
         total_clusters = vinfo.total_clusters
@@ -997,6 +1012,312 @@ class ZoneOptimizerExecutor:
         return cursor
 
 
+class SlidingWindowPlacer:
+    """Places giant multi-file sets contiguously using 64 MB atomic VCN slices & slice evacuation."""
+
+    def __init__(
+        self,
+        backend: DiskBackend,
+        speed_model: HddSpeedModel | None = None,
+        slice_bytes: int = 64 * 1024 * 1024,
+    ) -> None:
+        self.backend = backend
+        self.speed_model = speed_model or HddSpeedModel()
+        self.slice_bytes = max(1024 * 1024, slice_bytes)
+
+    def place_set_contiguously(
+        self,
+        label: str,
+        files_to_place: list[FileEntry],
+        target_lcn: int,
+        target_row: int = 0,
+        target_col: int = 0,
+        progress_cb: Callable[[DefragProgress], None] | None = None,
+        pause_event: threading.Event | None = None,
+        cancel_event: threading.Event | None = None,
+        slice_clusters_override: int | None = None,
+    ) -> MoveOperationReport:
+        t0 = time.perf_counter()
+        vinfo = self.backend.volume_info
+        if vinfo is None:
+            return MoveOperationReport()
+
+        movable = [
+            f
+            for f in files_to_place
+            if not f.is_locked and not f.is_system and f.cluster_count > 0 and f.extents
+        ]
+        skipped_locked = [f for f in files_to_place if f.is_locked or f.is_system]
+
+        report = MoveOperationReport()
+        for lf in skipped_locked:
+            report.errors.append(
+                ProblematicFile(
+                    path=lf.path,
+                    size_bytes=lf.size_bytes,
+                    fragments=lf.fragment_count,
+                    win32_error=5 if lf.is_system else 32,
+                    reason_code="KILITLI_DOSYA",
+                    reason_detail=lf.lock_reason or "Kilitli veya sistem dosyası taşınamaz.",
+                    lcn_start=lf.start_lcn,
+                )
+            )
+
+        if not movable:
+            report.elapsed_seconds = time.perf_counter() - t0
+            return report
+
+        prev_snapshot = _snapshot_files(movable)
+        total_clusters = vinfo.total_clusters
+        bpc = vinfo.bytes_per_cluster
+        total_needed = sum(f.cluster_count for f in movable)
+        total_bytes = sum(f.size_bytes for f in movable)
+        slice_clusters = (
+            max(1, slice_clusters_override)
+            if slice_clusters_override is not None
+            else max(1, self.slice_bytes // max(1, bpc))
+        )
+
+        cursor = max(0, min(target_lcn, max(0, total_clusters - total_needed)))
+        set_start = cursor
+        protected_end = min(total_clusters, set_start + total_needed)
+        total_slices = sum((f.cluster_count + slice_clusters - 1) // slice_clusters for f in movable)
+
+        free_idx = FreeSpaceIndex.from_bitmap_bytes(self.backend.get_bitmap_bytes(), total_clusters)
+        locked_intervals = _build_locked_intervals(self.backend.files)
+        extent_idx = ExtentIndex(self.backend.files)
+
+        processed_slices = 0
+        moved_slices = 0
+        bytes_moved = 0
+        first_placed_lcn: int | None = None
+        placed_set: set[int] = set()
+        evac_set: set[int] = set()
+
+        for f in movable:
+            if cancel_event and cancel_event.is_set():
+                break
+            vcn = 0
+            while vcn < f.cluster_count:
+                if cancel_event and cancel_event.is_set():
+                    break
+                if pause_event and pause_event.is_set():
+                    if progress_cb:
+                        progress_cb(
+                            DefragProgress(
+                                total_files=total_slices,
+                                processed_files=processed_slices,
+                                moved_files=moved_slices,
+                                failed_files=len(report.errors),
+                                bytes_moved=bytes_moved,
+                                total_bytes_to_move=total_bytes,
+                                current_file=f.path,
+                                source_lcn=f.start_lcn,
+                                target_lcn=-1,
+                                speed_mb_s=0.0,
+                                eta_seconds=0.0,
+                                is_paused=True,
+                            )
+                        )
+                    while pause_event.is_set():
+                        if cancel_event and cancel_event.is_set():
+                            break
+                        time.sleep(0.15)
+                if cancel_event and cancel_event.is_set():
+                    break
+
+                chunk_len = min(slice_clusters, f.cluster_count - vcn)
+                cursor = ZoneOptimizerExecutor._advance_past_locked(locked_intervals, cursor, chunk_len)
+                if cursor + chunk_len > total_clusters:
+                    report.errors.append(
+                        ProblematicFile(
+                            path=f.path,
+                            size_bytes=f.size_bytes,
+                            fragments=f.fragment_count,
+                            win32_error=112,
+                            reason_code="YETERSIZ_BOS_ALAN",
+                            reason_detail="Hedef bölgede kalan dilimler için yeterli alan kalmadı.",
+                            lcn_start=cursor,
+                        )
+                    )
+                    break
+
+                # Check if this exact VCN slice is already contiguously at `cursor`
+                cur_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
+                if len(cur_segs) == 1 and cur_segs[0] == (cursor, chunk_len):
+                    if first_placed_lcn is None:
+                        first_placed_lcn = cursor
+                    placed_set.add(f.file_id)
+                    vcn += chunk_len
+                    cursor += chunk_len
+                    processed_slices += 1
+                    continue
+
+                win_start = cursor
+                win_end = cursor + chunk_len
+
+                # 1) Evacuate any self-overlapping VCN sub-slices of `f` out of [win_start, win_end)
+                self_ov = get_overlapping_vcn_slices(f.extents, win_start, win_end)
+                self_blocked = False
+                for ov_vcn, ov_len in self_ov:
+                    tmp_gap = free_idx.find_nearest_gap(
+                        ov_len,
+                        max(0, total_clusters - ov_len),
+                        forbidden_range=(set_start, win_end),
+                    )
+                    if tmp_gap < 0:
+                        tmp_gap = free_idx.find_nearest_gap(
+                            ov_len, 0, forbidden_range=(set_start, win_end)
+                        )
+                    if tmp_gap < 0:
+                        self_blocked = True
+                        break
+                    old_segs = extract_vcn_slice_lcns(f.extents, ov_vcn, ov_len)
+                    ok_s, prob_s = self.backend.move_file_vcn_slice(f, ov_vcn, ov_len, tmp_gap)
+                    if ok_s:
+                        for olcn, olen in old_segs:
+                            free_idx.mark_free(olcn, olen)
+                        free_idx.mark_allocated(tmp_gap, ov_len)
+                        extent_idx.remove_file(f, [Extent(ov_vcn, l, ln) for l, ln in old_segs])
+                        extent_idx.add_file(f)
+                    else:
+                        if prob_s is not None:
+                            report.errors.append(prob_s)
+                        self_blocked = True
+                        break
+
+                if self_blocked:
+                    cursor = win_end
+                    continue
+
+                # 2) Evacuate ONLY the intersecting VCN sub-slices of overlapping occupants
+                occupants = extent_idx.find_overlapping(win_start, win_end, exclude_id=f.file_id)
+                occ_blocked = False
+                for occ in occupants:
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    ov_slices = get_overlapping_vcn_slices(occ.extents, win_start, win_end)
+                    for ov_vcn, ov_len in ov_slices:
+                        evac_gap = free_idx.find_nearest_gap(
+                            ov_len,
+                            max(0, total_clusters - ov_len),
+                            forbidden_range=(set_start, max(protected_end, win_end)),
+                        )
+                        if evac_gap < 0:
+                            evac_gap = free_idx.find_nearest_gap(
+                                ov_len,
+                                max(0, total_clusters - ov_len),
+                                forbidden_range=(set_start, win_end),
+                            )
+                        if evac_gap < 0:
+                            report.errors.append(
+                                ProblematicFile(
+                                    path=occ.path,
+                                    size_bytes=occ.size_bytes,
+                                    fragments=occ.fragment_count,
+                                    win32_error=112,
+                                    reason_code="TAHLIYE_ALAN_YOK",
+                                    reason_detail="Dilim tahliyesi için yeterli boş alan bulunamadı.",
+                                    lcn_start=win_start,
+                                )
+                            )
+                            cursor = win_end
+                            occ_blocked = True
+                            break
+
+                        old_occ_segs = extract_vcn_slice_lcns(occ.extents, ov_vcn, ov_len)
+                        ok_o, prob_o = self.backend.move_file_vcn_slice(occ, ov_vcn, ov_len, evac_gap)
+                        if ok_o:
+                            for olcn, olen in old_occ_segs:
+                                free_idx.mark_free(olcn, olen)
+                            free_idx.mark_allocated(evac_gap, ov_len)
+                            extent_idx.remove_file(occ, [Extent(ov_vcn, l, ln) for l, ln in old_occ_segs])
+                            extent_idx.add_file(occ)
+                            evac_set.add(occ.file_id)
+                        else:
+                            if prob_o is not None:
+                                report.errors.append(prob_o)
+                            locked_intervals = _merge_intervals(
+                                locked_intervals + [(l, l + ln) for l, ln in old_occ_segs]
+                            )
+                            occ_blocked = True
+                            break
+                    if occ_blocked:
+                        break
+
+                if occ_blocked:
+                    continue
+
+                # 3) Move f's VCN slice [vcn, vcn + chunk_len) into `cursor`
+                old_exts_snapshot = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                old_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
+                src_lcn = old_segs[0][0] if old_segs else f.start_lcn
+                ok, prob = self.backend.move_file_vcn_slice(f, vcn, chunk_len, cursor)
+                if ok:
+                    for olcn, olen in old_segs:
+                        free_idx.mark_free(olcn, olen)
+                    free_idx.mark_allocated(cursor, chunk_len)
+                    extent_idx.remove_file(f, old_exts_snapshot)
+                    extent_idx.add_file(f)
+                    if first_placed_lcn is None:
+                        first_placed_lcn = cursor
+                    placed_set.add(f.file_id)
+                    moved_slices += 1
+                    bytes_moved += chunk_len * bpc
+                elif prob is not None:
+                    report.errors.append(prob)
+                    cursor = win_end
+                    break
+
+                processed_slices += 1
+                vcn += chunk_len
+                cursor += chunk_len
+
+                elapsed = max(0.05, time.perf_counter() - t0)
+                speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
+                rem_bytes = max(0, total_bytes - bytes_moved)
+                eta_s = (rem_bytes / (1024 * 1024)) / max(1.0, speed_mb_s) if speed_mb_s > 0.1 else 0.0
+                if progress_cb:
+                    progress_cb(
+                        DefragProgress(
+                            total_files=total_slices,
+                            processed_files=processed_slices,
+                            moved_files=moved_slices,
+                            failed_files=len(report.errors),
+                            bytes_moved=bytes_moved,
+                            total_bytes_to_move=total_bytes,
+                            current_file=f.path,
+                            source_lcn=src_lcn,
+                            target_lcn=win_start if ok else -1,
+                            speed_mb_s=speed_mb_s,
+                            eta_seconds=eta_s,
+                            is_paused=False,
+                            moved_file=f if ok else None,
+                            old_extents=old_exts_snapshot if ok else None,
+                        )
+                    )
+
+        report.placed_files = [f for f in movable if f.file_id in placed_set]
+        by_id = {f.file_id: f for f in self.backend.files}
+        report.evacuated_files = [by_id[fid] for fid in evac_set if fid in by_id]
+        report.actual_start_lcn = first_placed_lcn if first_placed_lcn is not None else set_start
+        report.actual_row = target_row
+        report.actual_col = target_col
+        report.speed_estimate = self.speed_model.estimate_placement(
+            label=label,
+            files=report.placed_files if report.placed_files else movable,
+            target_lcn=report.actual_start_lcn,
+            target_row=target_row,
+            target_col=target_col,
+            total_clusters=total_clusters,
+            bytes_per_cluster=bpc,
+            prev_files_snapshot=prev_snapshot,
+            is_preview=False,
+        )
+        report.elapsed_seconds = time.perf_counter() - t0
+        return report
+
+
 class ScanWorker(QThread):
     """Background worker that scans volume bitmap and file extents."""
 
@@ -1117,6 +1438,63 @@ class DefragWorker(QThread):
                 )
             bm = self.backend.get_bitmap_bytes()
             self.finished_defrag.emit(moved, errs, bm)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class SlidingPlacementWorker(QThread):
+    """Background worker for 64 MB sliding-window contiguous placement of large sets."""
+
+    progress = Signal(object)
+    finished_place = Signal(object, object)  # (MoveOperationReport, bytes | None)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        backend: DiskBackend,
+        speed_model: HddSpeedModel,
+        label: str,
+        files_to_place: list[FileEntry],
+        target_lcn: int,
+        target_row: int = 0,
+        target_col: int = 0,
+    ) -> None:
+        super().__init__()
+        self.backend = backend
+        self.speed_model = speed_model
+        self.label = label
+        self.files_to_place = files_to_place
+        self.target_lcn = target_lcn
+        self.target_row = target_row
+        self.target_col = target_col
+        self.pause_event = threading.Event()
+        self.cancel_event = threading.Event()
+
+    def pause(self) -> None:
+        self.pause_event.set()
+
+    def resume(self) -> None:
+        self.pause_event.clear()
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        self.pause_event.clear()
+
+    def run(self) -> None:
+        try:
+            placer = SlidingWindowPlacer(self.backend, self.speed_model)
+            report = placer.place_set_contiguously(
+                label=self.label,
+                files_to_place=self.files_to_place,
+                target_lcn=self.target_lcn,
+                target_row=self.target_row,
+                target_col=self.target_col,
+                progress_cb=lambda p: self.progress.emit(p),
+                pause_event=self.pause_event,
+                cancel_event=self.cancel_event,
+            )
+            bm = self.backend.get_bitmap_bytes()
+            self.finished_place.emit(report, bm)
         except Exception as exc:
             self.failed.emit(str(exc))
 

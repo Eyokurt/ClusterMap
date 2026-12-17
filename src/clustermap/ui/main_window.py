@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import os
 import subprocess
 import sys
 import time
@@ -30,6 +31,7 @@ from clustermap.defrag_engine import (
     LiveWatcherWorker,
     PlacementWorker,
     ScanWorker,
+    SlidingPlacementWorker,
 )
 from clustermap.disk_backend import DiskBackend, SimulatedHddBackend, WindowsNtfsBackend
 from clustermap.map_projection import DiskMapGrid
@@ -85,6 +87,7 @@ class MainWindow(QMainWindow):
         self._scan_worker: ScanWorker | None = None
         self._place_worker: PlacementWorker | None = None
         self._defrag_worker: DefragWorker | None = None
+        self._sliding_worker: SlidingPlacementWorker | None = None
         self._watcher_worker: LiveWatcherWorker | None = None
 
         self._watcher_timer = QTimer(self)
@@ -272,6 +275,8 @@ class MainWindow(QMainWindow):
         self._bottom_tabs = BottomTabs()
         self._bottom_tabs.files_selected.connect(self._on_table_files_selected)
         self._bottom_tabs.defrag_selected_requested.connect(self._on_defrag_selected)
+        self._bottom_tabs.pack_set_requested.connect(self._on_pack_set_requested)
+        self._bottom_tabs.pack_folder_requested.connect(self._on_pack_folder_requested)
 
         v_split.addWidget(h_split)
         v_split.addWidget(self._bottom_tabs)
@@ -647,6 +652,14 @@ class MainWindow(QMainWindow):
         self._log(f"Defrag bitti: {moved} başarılı, {len(errors)} başarısız.")
 
     def toggle_pause_defrag(self) -> None:
+        if self._sliding_worker and self._sliding_worker.isRunning():
+            if self._sliding_worker.pause_event.is_set():
+                self._sliding_worker.resume()
+                self._pause_btn.setText("Duraklat")
+            else:
+                self._sliding_worker.pause()
+                self._pause_btn.setText("Devam Et")
+            return
         if not self._defrag_worker or not self._defrag_worker.isRunning():
             return
         if self._defrag_worker.pause_event.is_set():
@@ -719,6 +732,80 @@ class MainWindow(QMainWindow):
         if sel:
             self.start_defrag(sel)
 
+    def _on_pack_set_requested(self, file_ids: list[int]) -> None:
+        if self._backend is None:
+            return
+        id_set = set(file_ids)
+        sel = [f for f in self._backend.files if f.file_id in id_set]
+        if sel:
+            self.start_sliding_placement(f"Seçili Set ({len(sel)} dosya)", sel)
+
+    def _on_pack_folder_requested(self, folder: str) -> None:
+        if self._backend is None:
+            return
+        norm_folder = folder.rstrip("\\").lower()
+        files = [
+            f
+            for f in self._backend.files
+            if os.path.dirname(f.path).rstrip("\\").lower() == norm_folder
+            and not is_recycle_bin_path(f.path)
+        ]
+        if files:
+            folder_name = os.path.basename(folder.rstrip("\\")) or folder
+            self.start_sliding_placement(f"Klasör: {folder_name} ({len(files)} dosya)", files)
+
+    def start_sliding_placement(
+        self,
+        label: str,
+        files: list[FileEntry],
+        target_lcn: int = 0,
+        target_row: int = 0,
+        target_col: int = 0,
+    ) -> None:
+        if self._backend is None or self._backend.volume_info is None:
+            return
+        if self._sliding_worker and self._sliding_worker.isRunning():
+            return
+        if self._defrag_worker and self._defrag_worker.isRunning():
+            return
+
+        self._scan_btn.setEnabled(False)
+        self._defrag_btn.setEnabled(False)
+        self._defrag_mode_combo.setEnabled(False)
+        self._pause_btn.setEnabled(True)
+        self._stop_btn.setEnabled(True)
+        self._progress_bar.setVisible(True)
+        self._progress_bar.setRange(0, 100)
+        self._progress_bar.setValue(0)
+        self._status_lbl.setText(f"64 MB dilimli yerleştirme başlatılıyor: {label}...")
+
+        self._sliding_worker = SlidingPlacementWorker(
+            backend=self._backend,
+            speed_model=self._speed_model,
+            label=label,
+            files_to_place=files,
+            target_lcn=target_lcn,
+            target_row=target_row,
+            target_col=target_col,
+        )
+        self._sliding_worker.progress.connect(self._on_defrag_progress)
+        self._sliding_worker.finished_place.connect(self._on_sliding_finished)
+        self._sliding_worker.failed.connect(self._on_worker_failed)
+        self._sliding_worker.start()
+        self._log(f"64 MB kayar pencere yerleştirme başlatıldı: {label}")
+
+    def _on_sliding_finished(
+        self, report: MoveOperationReport, bitmap_bytes: bytes | None = None
+    ) -> None:
+        self._map_widget.set_active_transfer(None, None)
+        self._scan_btn.setEnabled(True)
+        self._defrag_btn.setEnabled(True)
+        self._defrag_mode_combo.setEnabled(True)
+        self._pause_btn.setEnabled(False)
+        self._pause_btn.setText("Duraklat")
+        self._stop_btn.setEnabled(False)
+        self._on_place_finished(report, bitmap_bytes=bitmap_bytes)
+
     def _on_empty_recycle_bin(self) -> None:
         if self._backend is None or self._backend.volume_info is None:
             return
@@ -771,6 +858,9 @@ class MainWindow(QMainWindow):
         if self._defrag_worker and self._defrag_worker.isRunning():
             self._defrag_worker.cancel()
             self._defrag_worker.wait(2000)
+        if self._sliding_worker and self._sliding_worker.isRunning():
+            self._sliding_worker.cancel()
+            self._sliding_worker.wait(2000)
         if self._watcher_worker and self._watcher_worker.isRunning():
             self._watch_btn.setChecked(False)
             self._watcher_worker.stop()

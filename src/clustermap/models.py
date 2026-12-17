@@ -178,6 +178,88 @@ class Extent:
     length: int
 
 
+def extract_vcn_slice_lcns(
+    extents: list[Extent], start_vcn: int, cluster_count: int
+) -> list[tuple[int, int]]:
+    """Return physical (lcn, length) segments belonging to [start_vcn, start_vcn + cluster_count)."""
+    if cluster_count <= 0:
+        return []
+    end_vcn = start_vcn + cluster_count
+    segs: list[tuple[int, int]] = []
+    for ext in extents:
+        ext_end = ext.vcn + ext.length
+        if ext_end <= start_vcn or ext.vcn >= end_vcn:
+            continue
+        ov_start = max(start_vcn, ext.vcn)
+        ov_end = min(end_vcn, ext_end)
+        if ext.lcn >= 0 and ov_end > ov_start:
+            segs.append((ext.lcn + (ov_start - ext.vcn), ov_end - ov_start))
+    return segs
+
+
+def apply_slice_move_to_extents(
+    extents: list[Extent], start_vcn: int, cluster_count: int, target_lcn: int
+) -> list[Extent]:
+    """Update extents after moving VCN slice [start_vcn, start_vcn + cluster_count) to target_lcn."""
+    if cluster_count <= 0:
+        return list(extents)
+    end_vcn = start_vcn + cluster_count
+    updated: list[Extent] = []
+    for ext in extents:
+        ext_end = ext.vcn + ext.length
+        if ext_end <= start_vcn or ext.vcn >= end_vcn:
+            updated.append(Extent(ext.vcn, ext.lcn, ext.length))
+            continue
+        if ext.vcn < start_vcn:
+            left_len = start_vcn - ext.vcn
+            updated.append(Extent(ext.vcn, ext.lcn, left_len))
+        if ext_end > end_vcn:
+            right_len = ext_end - end_vcn
+            right_lcn = ext.lcn + (end_vcn - ext.vcn) if ext.lcn >= 0 else ext.lcn
+            updated.append(Extent(end_vcn, right_lcn, right_len))
+
+    updated.append(Extent(start_vcn, target_lcn, cluster_count))
+    updated.sort(key=lambda e: e.vcn)
+
+    coalesced: list[Extent] = []
+    for ext in updated:
+        if (
+            coalesced
+            and coalesced[-1].vcn + coalesced[-1].length == ext.vcn
+            and coalesced[-1].lcn >= 0
+            and ext.lcn >= 0
+            and coalesced[-1].lcn + coalesced[-1].length == ext.lcn
+        ):
+            coalesced[-1] = Extent(
+                coalesced[-1].vcn,
+                coalesced[-1].lcn,
+                coalesced[-1].length + ext.length,
+            )
+        else:
+            coalesced.append(ext)
+    return coalesced
+
+
+def get_overlapping_vcn_slices(
+    extents: list[Extent], win_start: int, win_end: int
+) -> list[tuple[int, int]]:
+    """Return (vcn, length) sub-slices of `extents` whose physical LCNs intersect [win_start, win_end)."""
+    if win_end <= win_start:
+        return []
+    slices: list[tuple[int, int]] = []
+    for ext in extents:
+        if ext.lcn < 0 or ext.length <= 0:
+            continue
+        ext_lcn_end = ext.lcn + ext.length
+        if ext_lcn_end <= win_start or ext.lcn >= win_end:
+            continue
+        ov_lcn_start = max(win_start, ext.lcn)
+        ov_lcn_end = min(win_end, ext_lcn_end)
+        vcn_start = ext.vcn + (ov_lcn_start - ext.lcn)
+        slices.append((vcn_start, ov_lcn_end - ov_lcn_start))
+    return slices
+
+
 @dataclass(slots=True)
 class FileEntry:
     """Tracked file on an NTFS or simulated volume."""
