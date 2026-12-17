@@ -584,6 +584,7 @@ class WindowsNtfsBackend(DiskBackend):
         self._volume_info: VolumeInfo | None = None
         self._files: list[FileEntry] = []
         self._problematic: list[ProblematicFile] = []
+        self._bytes_moved_since_breath: int = 0
 
     @property
     def volume_info(self) -> VolumeInfo | None:
@@ -789,12 +790,35 @@ class WindowsNtfsBackend(DiskBackend):
             progress_cb(scanned, total_pending, f"{self._drive_letter}\\ Tarama tamamlandı", vinfo, self.get_bitmap_bytes())
         return vinfo
 
+    def _pace_hdd_io(self, moved_clusters: int) -> None:
+        """Yield briefly after every 256 MB moved on spinning HDDs to prevent controller saturation."""
+        if self._volume_info is None or self._volume_info.is_ssd:
+            return
+        self._bytes_moved_since_breath += moved_clusters * self._volume_info.bytes_per_cluster
+        if self._bytes_moved_since_breath >= 256 * 1024 * 1024:
+            self._bytes_moved_since_breath = 0
+            time.sleep(0.025)
+
     def get_bitmap_bytes(self) -> bytes:
         with self._bitmap_lock:
-            handle = self._ensure_bitmap_handle()
             hint = self._volume_info.total_clusters if self._volume_info else 1_000_000
-            _, _, raw = win32_api.get_volume_bitmap(handle, hint)
-            return raw
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    handle = self._ensure_bitmap_handle()
+                    _, _, raw = win32_api.get_volume_bitmap(handle, hint)
+                    return raw
+                except OSError as exc:
+                    last_exc = exc
+                    if exc.errno in (6, 21) and attempt < 2:
+                        win32_api.close_handle(self._bitmap_handle)
+                        self._bitmap_handle = None
+                        time.sleep(0.5)
+                        continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
+            return b""
 
     def move_file_to_lcn(
         self, file_entry: FileEntry, target_lcn: int
@@ -828,6 +852,7 @@ class WindowsNtfsBackend(DiskBackend):
             new_extents, q_err = win32_api.get_file_extents(file_entry.path)
             if q_err is None and new_extents:
                 file_entry.extents = new_extents
+            self._pace_hdd_io(file_entry.cluster_count)
             return (True, None)
 
     def move_file_vcn_slice(
@@ -863,6 +888,7 @@ class WindowsNtfsBackend(DiskBackend):
             file_entry.extents = apply_slice_move_to_extents(
                 file_entry.extents, start_vcn, cluster_count, target_lcn
             )
+            self._pace_hdd_io(cluster_count)
             return (True, None)
 
     def measure_read_speed(self, file_entry: FileEntry) -> float | None:

@@ -199,6 +199,11 @@ def describe_win32_error(code: int) -> tuple[str, str]:
     return (f"WIN32_{code}", f"Windows API hatası (Kod: {code}).")
 
 
+def is_drive_disconnect_error(code: int) -> bool:
+    """Return True if Win32 error code indicates the drive went offline or disconnected."""
+    return code in (21, 55, 1117, 1167)
+
+
 def is_admin() -> bool:
     """Return True if current process has elevated Administrator privileges."""
     try:

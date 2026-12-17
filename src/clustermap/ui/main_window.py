@@ -122,9 +122,11 @@ class MainWindow(QMainWindow):
         tb.addSeparator()
 
         self._defrag_mode_combo = QComboBox()
+        self._defrag_mode_combo.addItem("3 Fazlı Akıllı (Büyükler Dışta)", DefragMode.SMART_3PHASE)
         self._defrag_mode_combo.addItem("Grupları Diz (Optimize)", DefragMode.ZONE_PACK_GROUPS)
         self._defrag_mode_combo.addItem("Hızlı (Parçalılar)", DefragMode.FRAGMENTED_ONLY)
         self._defrag_mode_combo.setToolTip(
+            "3 Fazlı Akıllı: Küçükleri uzak boşluğa çeker, büyük klasörleri 64 MB dilimlerle dış halkaya yazar, sonra küçükleri içte sıralar.\n"
             "Grupları Diz: Tüm dosyaları gruplarına göre dış halkadan içeriye sıkıştırır.\n"
             "Hızlı: Yalnızca parçalı dosyaları tek parça haline getirir."
         )
@@ -606,16 +608,27 @@ class MainWindow(QMainWindow):
         self._defrag_worker.finished_defrag.connect(self._on_defrag_finished)
         self._defrag_worker.failed.connect(self._on_worker_failed)
         self._defrag_worker.start()
-        mode_name = "Grup & Bölge Optimizasyonu" if mode == DefragMode.ZONE_PACK_GROUPS else "Hızlı Parça Birleştirme"
+        if mode == DefragMode.SMART_3PHASE:
+            mode_name = "3 Fazlı Akıllı Optimizasyon"
+        elif mode == DefragMode.ZONE_PACK_GROUPS:
+            mode_name = "Grup & Bölge Optimizasyonu"
+        else:
+            mode_name = "Hızlı Parça Birleştirme"
         self._log(f"{mode_name} başlatıldı.")
 
     def _on_defrag_progress(self, p: DefragProgress) -> None:
-        pct = int((p.processed_files / max(1, p.total_files)) * 100)
+        if p.total_bytes_to_move > 0:
+            pct = min(100, int((p.bytes_moved / p.total_bytes_to_move) * 100))
+        else:
+            pct = int((p.processed_files / max(1, p.total_files)) * 100)
         self._progress_bar.setValue(pct)
-        state = "Duraklatıldı" if p.is_paused else "Birleştiriliyor"
+
+        state = "Duraklatıldı" if p.is_paused else (p.phase_label or "Birleştiriliyor")
         self._status_lbl.setText(f"{state}: {p.current_file}")
         self._telemetry_lbl.setText(
-            f"{p.processed_files}/{p.total_files} · {p.speed_mb_s:.1f} MB/s · Kalan: {format_duration(p.eta_seconds)}"
+            f"{format_bytes(p.bytes_moved)} / {format_bytes(p.total_bytes_to_move)} · "
+            f"{p.processed_files:,}/{p.total_files:,} · {p.speed_mb_s:.1f} MB/s · "
+            f"Kalan: {format_duration(p.eta_seconds)}"
         )
         if p.moved_file is not None and p.old_extents and self._grid is not None:
             self._grid.update_moved_file(p.moved_file, p.old_extents)
@@ -644,12 +657,27 @@ class MainWindow(QMainWindow):
 
         if errors:
             self._problematic_all.extend(errors)
-        self._refresh_full_projection(bitmap_bytes=bitmap_bytes)
+        if bitmap_bytes is not None:
+            self._refresh_full_projection(bitmap_bytes=bitmap_bytes)
+        else:
+            try:
+                self._refresh_full_projection()
+            except OSError:
+                pass
+
         self._status_lbl.setText(
             f"Defragmantasyon bitti: {moved} dosya birleştirildi, {len(errors)} sorunlu dosya."
         )
         self._telemetry_lbl.setText("")
         self._log(f"Defrag bitti: {moved} başarılı, {len(errors)} başarısız.")
+
+        if any(win32_api.is_drive_disconnect_error(e.win32_error) for e in errors):
+            QMessageBox.warning(
+                self,
+                "Sürücü Bağlantısı Kesildi",
+                "İşlem sırasında sürücü 'Sürücü hazır değil / bağlantı kesildi' hatası verdi ve güvenlik için durduruldu.\n\n"
+                "SATA/USB kablo bağlantısını ve disk sağlığını (SMART) kontrol ettikten sonra diski yeniden tarayabilirsiniz.",
+            )
 
     def toggle_pause_defrag(self) -> None:
         if self._sliding_worker and self._sliding_worker.isRunning():

@@ -12,6 +12,7 @@ from typing import Callable
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
+from clustermap import win32_api
 from clustermap.disk_backend import DiskBackend, SimulatedHddBackend
 from clustermap.models import (
     OPTIMAL_ZONE_ORDER,
@@ -1318,6 +1319,526 @@ class SlidingWindowPlacer:
         return report
 
 
+class SmartThreePhaseOptimizer:
+    """3-Phase Smart Platter Optimizer:
+    Phase 1: Evacuate small files from the outer fast zone to inner free space.
+    Phase 2: Pack large folders/files (largest first) contiguously at outer tracks via 64 MB slices.
+    Phase 3: Compact small folders contiguously in the inner zone.
+    """
+
+    def __init__(self, backend: DiskBackend, slice_bytes: int = 64 * 1024 * 1024) -> None:
+        self.backend = backend
+        self.slice_bytes = max(1024 * 1024, slice_bytes)
+
+    def run(
+        self,
+        progress_cb: Callable[[DefragProgress], None] | None = None,
+        pause_event: threading.Event | None = None,
+        cancel_event: threading.Event | None = None,
+        clusters_per_row: int = 0,
+        slice_clusters_override: int | None = None,
+    ) -> tuple[int, list[ProblematicFile]]:
+        vinfo = self.backend.volume_info
+        if vinfo is None:
+            return (0, [])
+
+        total_clusters = vinfo.total_clusters
+        bpc = max(1, vinfo.bytes_per_cluster)
+        slice_clusters = (
+            max(1, slice_clusters_override)
+            if slice_clusters_override is not None
+            else max(1, self.slice_bytes // bpc)
+        )
+
+        movable = [
+            f
+            for f in self.backend.files
+            if not f.is_locked
+            and not f.is_system
+            and f.cluster_count > 0
+            and f.extents
+            and not is_recycle_bin_path(f.path)
+        ]
+        if not movable:
+            return (0, [])
+
+        # Group by folder to compute folder cluster weight
+        folder_clusters: dict[str, int] = {}
+        for f in movable:
+            d = os.path.dirname(f.path).lower()
+            folder_clusters[d] = folder_clusters.get(d, 0) + f.cluster_count
+
+        total_movable_bytes = sum(f.size_bytes for f in movable)
+        large_thresh_bytes = max(
+            32 * 1024 * 1024,
+            min(256 * 1024 * 1024, int(total_movable_bytes * 0.02)),
+        )
+        large_thresh_cl = max(1, large_thresh_bytes // bpc)
+
+        large_files: list[FileEntry] = []
+        small_files: list[FileEntry] = []
+        for f in movable:
+            d = os.path.dirname(f.path).lower()
+            if f.cluster_count >= large_thresh_cl or folder_clusters.get(d, 0) >= large_thresh_cl:
+                large_files.append(f)
+            else:
+                small_files.append(f)
+
+        large_files.sort(
+            key=lambda f: (
+                -folder_clusters.get(os.path.dirname(f.path).lower(), 0),
+                os.path.dirname(f.path).lower(),
+                -f.cluster_count,
+                f.name.lower(),
+            )
+        )
+        small_files.sort(
+            key=lambda f: (
+                -folder_clusters.get(os.path.dirname(f.path).lower(), 0),
+                os.path.dirname(f.path).lower(),
+                -f.cluster_count,
+                f.name.lower(),
+            )
+        )
+
+        big_zone_clusters = sum(f.cluster_count for f in large_files)
+        big_zone_end = min(
+            total_clusters,
+            big_zone_clusters + (clusters_per_row if clusters_per_row > 0 else 0),
+        )
+
+        small_to_evac = [
+            f
+            for f in small_files
+            if any(ext.lcn < big_zone_end for ext in f.extents if ext.lcn >= 0)
+        ]
+
+        total_steps = len(small_to_evac) + len(large_files) + len(small_files)
+        total_work_bytes = (
+            sum(f.size_bytes for f in small_to_evac)
+            + sum(f.size_bytes for f in large_files)
+            + sum(f.size_bytes for f in small_files)
+        )
+
+        free_idx = FreeSpaceIndex.from_bitmap_bytes(self.backend.get_bitmap_bytes(), total_clusters)
+        locked_intervals = _build_locked_intervals(self.backend.files)
+        extent_idx = ExtentIndex(self.backend.files)
+
+        t_start = time.perf_counter()
+        processed_steps = 0
+        moved_count = 0
+        bytes_moved = 0
+        errors: list[ProblematicFile] = []
+        disconnected = False
+
+        def check_pause_cancel(cur_path: str, cur_lcn: int, phase_lbl: str) -> bool:
+            if cancel_event and cancel_event.is_set():
+                return True
+            if pause_event and pause_event.is_set():
+                if progress_cb:
+                    progress_cb(
+                        DefragProgress(
+                            total_files=total_steps,
+                            processed_files=processed_steps,
+                            moved_files=moved_count,
+                            failed_files=len(errors),
+                            bytes_moved=bytes_moved,
+                            total_bytes_to_move=total_work_bytes,
+                            current_file=cur_path,
+                            source_lcn=cur_lcn,
+                            target_lcn=-1,
+                            speed_mb_s=0.0,
+                            eta_seconds=0.0,
+                            is_paused=True,
+                            phase_label=phase_lbl,
+                        )
+                    )
+                while pause_event.is_set():
+                    if cancel_event and cancel_event.is_set():
+                        return True
+                    time.sleep(0.15)
+            return bool(cancel_event and cancel_event.is_set())
+
+        def emit_prog(
+            cur_path: str,
+            src_lcn: int,
+            dst_lcn: int,
+            phase_lbl: str,
+            moved_f: FileEntry | None = None,
+            old_exts: list[Extent] | None = None,
+        ) -> None:
+            if not progress_cb:
+                return
+            elapsed = max(0.05, time.perf_counter() - t_start)
+            speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
+            rem_bytes = max(0, total_work_bytes - bytes_moved)
+            eta_s = (rem_bytes / (1024 * 1024)) / max(1.0, speed_mb_s) if speed_mb_s > 0.1 else 0.0
+            progress_cb(
+                DefragProgress(
+                    total_files=total_steps,
+                    processed_files=processed_steps,
+                    moved_files=moved_count,
+                    failed_files=len(errors),
+                    bytes_moved=bytes_moved,
+                    total_bytes_to_move=total_work_bytes,
+                    current_file=cur_path,
+                    source_lcn=src_lcn,
+                    target_lcn=dst_lcn,
+                    speed_mb_s=speed_mb_s,
+                    eta_seconds=eta_s,
+                    is_paused=False,
+                    moved_file=moved_f,
+                    old_extents=old_exts,
+                    phase_label=phase_lbl,
+                )
+            )
+
+        # --- PHASE 1: Evacuate small files from outer zone to inner free space ---
+        phase1 = "Faz 1/3 · Küçükler Uzak Boşluğa Taşınıyor"
+        for f in small_to_evac:
+            if check_pause_cancel(f.path, f.start_lcn, phase1):
+                break
+            gap = free_idx.find_nearest_gap(
+                f.cluster_count,
+                max(0, total_clusters - f.cluster_count),
+                forbidden_range=(0, big_zone_end),
+            )
+            if gap >= 0:
+                src_lcn = f.start_lcn
+                old_exts = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                ok, prob = self.backend.move_file_to_lcn(f, gap)
+                if ok:
+                    extent_idx.remove_file(f, old_exts)
+                    extent_idx.add_file(f)
+                    for e in old_exts:
+                        free_idx.mark_free(e.lcn, e.length)
+                    free_idx.mark_allocated(gap, f.cluster_count)
+                    moved_count += 1
+                    bytes_moved += f.size_bytes
+                    processed_steps += 1
+                    emit_prog(f.path, src_lcn, gap, phase1, moved_f=f, old_exts=old_exts)
+                    continue
+                if prob is not None:
+                    errors.append(prob)
+                    if win32_api.is_drive_disconnect_error(prob.win32_error):
+                        disconnected = True
+                        break
+            processed_steps += 1
+            emit_prog(f.path, f.start_lcn, -1, phase1)
+
+        if disconnected or (cancel_event and cancel_event.is_set()):
+            return (moved_count, errors)
+
+        # --- PHASE 2: Pack large folders/files contiguously at outer tracks via 64 MB slices ---
+        phase2 = "Faz 2/3 · Büyük Klasörler Dış Halkaya Yazılıyor"
+        cursor = 0
+        prev_folder: str | None = None
+        suffix_large = [0] * (len(large_files) + 1)
+        for i in range(len(large_files) - 1, -1, -1):
+            suffix_large[i] = suffix_large[i + 1] + large_files[i].cluster_count
+
+        for idx, f in enumerate(large_files):
+            if check_pause_cancel(f.path, f.start_lcn, phase2):
+                break
+
+            cur_folder = os.path.dirname(f.path).lower()
+            if (
+                prev_folder is not None
+                and cur_folder != prev_folder
+                and clusters_per_row > 0
+                and cursor % clusters_per_row != 0
+            ):
+                next_row = ((cursor // clusters_per_row) + 1) * clusters_per_row
+                if next_row + suffix_large[idx] <= total_clusters:
+                    cursor = next_row
+            prev_folder = cur_folder
+
+            vcn = 0
+            while vcn < f.cluster_count and not disconnected:
+                if check_pause_cancel(f.path, f.start_lcn, phase2):
+                    break
+                chunk_len = min(slice_clusters, f.cluster_count - vcn)
+                cursor = ZoneOptimizerExecutor._advance_past_locked(locked_intervals, cursor, chunk_len)
+                if cursor + chunk_len > total_clusters:
+                    break
+
+                cur_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
+                if len(cur_segs) == 1 and cur_segs[0] == (cursor, chunk_len):
+                    vcn += chunk_len
+                    cursor += chunk_len
+                    continue
+
+                win_start = cursor
+                win_end = cursor + chunk_len
+
+                # Self-overlap evacuation
+                self_ov = get_overlapping_vcn_slices(f.extents, win_start, win_end)
+                self_blocked = False
+                for ov_vcn, ov_len in self_ov:
+                    tmp_gap = free_idx.find_nearest_gap(
+                        ov_len,
+                        max(0, total_clusters - ov_len),
+                        forbidden_range=(0, win_end),
+                    )
+                    if tmp_gap < 0:
+                        self_blocked = True
+                        break
+                    old_exts_s = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                    old_segs = extract_vcn_slice_lcns(f.extents, ov_vcn, ov_len)
+                    ok_s, prob_s = self.backend.move_file_vcn_slice(f, ov_vcn, ov_len, tmp_gap)
+                    if ok_s:
+                        for olcn, olen in old_segs:
+                            free_idx.mark_free(olcn, olen)
+                        free_idx.mark_allocated(tmp_gap, ov_len)
+                        extent_idx.remove_file(f, old_exts_s)
+                        extent_idx.add_file(f)
+                    else:
+                        if prob_s is not None:
+                            errors.append(prob_s)
+                            if win32_api.is_drive_disconnect_error(prob_s.win32_error):
+                                disconnected = True
+                                break
+                        self_blocked = True
+                        break
+
+                if disconnected:
+                    break
+                if self_blocked:
+                    cursor = win_end
+                    continue
+
+                # Slice-level occupant evacuation
+                occupants = extent_idx.find_overlapping(win_start, win_end, exclude_id=f.file_id)
+                occ_blocked = False
+                for occ in occupants:
+                    if check_pause_cancel(occ.path, occ.start_lcn, phase2):
+                        break
+                    ov_slices = get_overlapping_vcn_slices(occ.extents, win_start, win_end)
+                    for ov_vcn, ov_len in ov_slices:
+                        evac_gap = free_idx.find_nearest_gap(
+                            ov_len,
+                            max(0, total_clusters - ov_len),
+                            forbidden_range=(0, max(big_zone_end, win_end)),
+                        )
+                        if evac_gap < 0:
+                            evac_gap = free_idx.find_nearest_gap(
+                                ov_len,
+                                max(0, total_clusters - ov_len),
+                                forbidden_range=(0, win_end),
+                            )
+                        if evac_gap < 0:
+                            errors.append(
+                                ProblematicFile(
+                                    path=occ.path,
+                                    size_bytes=occ.size_bytes,
+                                    fragments=occ.fragment_count,
+                                    win32_error=112,
+                                    reason_code="TAHLIYE_ALAN_YOK",
+                                    reason_detail="Dilim tahliyesi için boşluk kalmadı.",
+                                    lcn_start=win_start,
+                                )
+                            )
+                            cursor = win_end
+                            occ_blocked = True
+                            break
+
+                        old_occ_exts = [Extent(e.vcn, e.lcn, e.length) for e in occ.extents]
+                        old_occ_segs = extract_vcn_slice_lcns(occ.extents, ov_vcn, ov_len)
+                        ok_o, prob_o = self.backend.move_file_vcn_slice(occ, ov_vcn, ov_len, evac_gap)
+                        if ok_o:
+                            for olcn, olen in old_occ_segs:
+                                free_idx.mark_free(olcn, olen)
+                            free_idx.mark_allocated(evac_gap, ov_len)
+                            extent_idx.remove_file(occ, old_occ_exts)
+                            extent_idx.add_file(occ)
+                            emit_prog(occ.path, old_occ_segs[0][0] if old_occ_segs else -1, evac_gap, phase2, moved_f=occ, old_exts=old_occ_exts)
+                        else:
+                            if prob_o is not None:
+                                errors.append(prob_o)
+                                if win32_api.is_drive_disconnect_error(prob_o.win32_error):
+                                    disconnected = True
+                                    break
+                            locked_intervals = _merge_intervals(
+                                locked_intervals + [(l, l + ln) for l, ln in old_occ_segs]
+                            )
+                            occ_blocked = True
+                            break
+                    if occ_blocked or disconnected:
+                        break
+
+                if disconnected:
+                    break
+                if occ_blocked:
+                    continue
+
+                # Place large slice at cursor
+                old_exts_snap = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                old_segs = extract_vcn_slice_lcns(f.extents, vcn, chunk_len)
+                src_lcn = old_segs[0][0] if old_segs else f.start_lcn
+                ok, prob = self.backend.move_file_vcn_slice(f, vcn, chunk_len, cursor)
+                if ok:
+                    for olcn, olen in old_segs:
+                        free_idx.mark_free(olcn, olen)
+                    free_idx.mark_allocated(cursor, chunk_len)
+                    extent_idx.remove_file(f, old_exts_snap)
+                    extent_idx.add_file(f)
+                    moved_count += 1
+                    bytes_moved += chunk_len * bpc
+                    emit_prog(f.path, src_lcn, win_start, phase2, moved_f=f, old_exts=old_exts_snap)
+                elif prob is not None:
+                    errors.append(prob)
+                    if win32_api.is_drive_disconnect_error(prob.win32_error):
+                        disconnected = True
+                        break
+                    cursor = win_end
+                    break
+
+                vcn += chunk_len
+                cursor += chunk_len
+
+            processed_steps += 1
+            if disconnected or (cancel_event and cancel_event.is_set()):
+                break
+
+        if disconnected or (cancel_event and cancel_event.is_set()):
+            return (moved_count, errors)
+
+        # --- PHASE 3: Compact small folders contiguously in inner zone ---
+        phase3 = "Faz 3/3 · Küçük Klasörler İç Bölgede Sıralanıyor"
+        suffix_small = [0] * (len(small_files) + 1)
+        for i in range(len(small_files) - 1, -1, -1):
+            suffix_small[i] = suffix_small[i + 1] + small_files[i].cluster_count
+
+        if clusters_per_row > 0 and cursor % clusters_per_row != 0 and small_files:
+            next_row = ((cursor // clusters_per_row) + 1) * clusters_per_row
+            if next_row + suffix_small[0] <= total_clusters:
+                cursor = next_row
+
+        for idx, f in enumerate(small_files):
+            if check_pause_cancel(f.path, f.start_lcn, phase3) or disconnected:
+                break
+
+            cl = f.cluster_count
+            placed_ok = False
+            skip_file = False
+            while not placed_ok and not skip_file and not disconnected:
+                if check_pause_cancel(f.path, f.start_lcn, phase3):
+                    break
+                cursor = ZoneOptimizerExecutor._advance_past_locked(locked_intervals, cursor, cl)
+                if cursor + cl > total_clusters:
+                    skip_file = True
+                    break
+
+                if len(f.extents) == 1 and f.extents[0].lcn == cursor:
+                    cursor += cl
+                    placed_ok = True
+                    break
+
+                win_start = cursor
+                win_end = cursor + cl
+
+                if any(ext.lcn < win_end and (ext.lcn + ext.length) > win_start for ext in f.extents):
+                    tmp_gap = free_idx.find_nearest_gap(
+                        cl, max(0, total_clusters - cl), forbidden_range=(0, win_end)
+                    )
+                    if tmp_gap < 0:
+                        cursor = max(
+                            ext.lcn + ext.length
+                            for ext in f.extents
+                            if ext.lcn < win_end and (ext.lcn + ext.length) > win_start
+                        )
+                        continue
+                    old_self = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                    ok_t, prob_t = self.backend.move_file_to_lcn(f, tmp_gap)
+                    if ok_t:
+                        extent_idx.remove_file(f, old_self)
+                        extent_idx.add_file(f)
+                        for e in old_self:
+                            free_idx.mark_free(e.lcn, e.length)
+                        free_idx.mark_allocated(tmp_gap, cl)
+                    else:
+                        if prob_t is not None:
+                            errors.append(prob_t)
+                            if win32_api.is_drive_disconnect_error(prob_t.win32_error):
+                                disconnected = True
+                                break
+                        skip_file = True
+                        break
+
+                occupants = extent_idx.find_overlapping(win_start, win_end, exclude_id=f.file_id)
+                blocked_retry = False
+                for occ in occupants:
+                    evac_gap = free_idx.find_nearest_gap(
+                        occ.cluster_count,
+                        max(0, total_clusters - occ.cluster_count),
+                        forbidden_range=(0, win_end),
+                    )
+                    if evac_gap < 0:
+                        cursor = max(
+                            e.lcn + e.length
+                            for e in occ.extents
+                            if e.lcn < win_end and (e.lcn + e.length) > win_start
+                        )
+                        blocked_retry = True
+                        break
+                    old_occ = [Extent(e.vcn, e.lcn, e.length) for e in occ.extents]
+                    ok_o, prob_o = self.backend.move_file_to_lcn(occ, evac_gap)
+                    if ok_o:
+                        extent_idx.remove_file(occ, old_occ)
+                        extent_idx.add_file(occ)
+                        for e in old_occ:
+                            free_idx.mark_free(e.lcn, e.length)
+                        free_idx.mark_allocated(evac_gap, occ.cluster_count)
+                        emit_prog(occ.path, old_occ[0].lcn if old_occ else -1, evac_gap, phase3, moved_f=occ, old_exts=old_occ)
+                    else:
+                        if prob_o is not None:
+                            errors.append(prob_o)
+                            if win32_api.is_drive_disconnect_error(prob_o.win32_error):
+                                disconnected = True
+                                break
+                        locked_intervals = _merge_intervals(
+                            locked_intervals + [(e.lcn, e.lcn + e.length) for e in occ.extents if e.lcn >= 0]
+                        )
+                        blocked_retry = True
+                        break
+
+                if disconnected:
+                    break
+                if blocked_retry:
+                    continue
+
+                src_lcn = f.start_lcn
+                old_exts = [Extent(e.vcn, e.lcn, e.length) for e in f.extents]
+                ok, prob = self.backend.move_file_to_lcn(f, cursor)
+                if ok:
+                    extent_idx.remove_file(f, old_exts)
+                    extent_idx.add_file(f)
+                    for e in old_exts:
+                        free_idx.mark_free(e.lcn, e.length)
+                    free_idx.mark_allocated(cursor, cl)
+                    moved_count += 1
+                    bytes_moved += f.size_bytes
+                    cursor += cl
+                    placed_ok = True
+                    processed_steps += 1
+                    emit_prog(f.path, src_lcn, win_start, phase3, moved_f=f, old_exts=old_exts)
+                else:
+                    if prob is not None:
+                        errors.append(prob)
+                        if win32_api.is_drive_disconnect_error(prob.win32_error):
+                            disconnected = True
+                            break
+                    cursor = win_end
+                    skip_file = True
+
+            if not placed_ok and not disconnected:
+                processed_steps += 1
+                if idx % 20 == 0 or idx == len(small_files) - 1:
+                    emit_prog(f.path, f.start_lcn, -1, phase3)
+
+        return (moved_count, errors)
+
+
 class ScanWorker(QThread):
     """Background worker that scans volume bitmap and file extents."""
 
@@ -1381,7 +1902,10 @@ class PlacementWorker(QThread):
                 mode=self.mode,
                 progress_cb=lambda txt: self.status_text.emit(txt),
             )
-            bm = self.backend.get_bitmap_bytes()
+            try:
+                bm: bytes | None = self.backend.get_bitmap_bytes()
+            except Exception:
+                bm = None
             self.finished_place.emit(report, bm)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -1421,7 +1945,14 @@ class DefragWorker(QThread):
 
     def run(self) -> None:
         try:
-            if self.mode == DefragMode.ZONE_PACK_GROUPS and self.target_files is None:
+            if self.mode == DefragMode.SMART_3PHASE and self.target_files is None:
+                moved, errs = SmartThreePhaseOptimizer(self.backend).run(
+                    progress_cb=lambda p: self.progress.emit(p),
+                    pause_event=self.pause_event,
+                    cancel_event=self.cancel_event,
+                    clusters_per_row=self.clusters_per_row,
+                )
+            elif self.mode == DefragMode.ZONE_PACK_GROUPS and self.target_files is None:
                 moved, errs = ZoneOptimizerExecutor(self.backend).run(
                     progress_cb=lambda p: self.progress.emit(p),
                     pause_event=self.pause_event,
@@ -1436,7 +1967,10 @@ class DefragWorker(QThread):
                     cancel_event=self.cancel_event,
                     clusters_per_row=self.clusters_per_row,
                 )
-            bm = self.backend.get_bitmap_bytes()
+            try:
+                bm: bytes | None = self.backend.get_bitmap_bytes()
+            except Exception:
+                bm = None
             self.finished_defrag.emit(moved, errs, bm)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -1493,7 +2027,10 @@ class SlidingPlacementWorker(QThread):
                 pause_event=self.pause_event,
                 cancel_event=self.cancel_event,
             )
-            bm = self.backend.get_bitmap_bytes()
+            try:
+                bm: bytes | None = self.backend.get_bitmap_bytes()
+            except Exception:
+                bm = None
             self.finished_place.emit(report, bm)
         except Exception as exc:
             self.failed.emit(str(exc))

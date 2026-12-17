@@ -122,7 +122,7 @@ class DiskMapGrid:
         self.cell_occupancy = reshaped.mean(axis=1, dtype=np.float32)
 
     def project_files(self, files: list[FileEntry]) -> None:
-        """Project all file extents onto the 2D grid using priority ordering."""
+        """Project all file extents onto the 2D grid by dominant cluster coverage."""
         n_cells = self.total_cells
         self.cell_group.fill(0)
         self.cell_file_id.fill(-1)
@@ -131,23 +131,42 @@ class DiskMapGrid:
 
         group_list = list(FileGroup)
         group_to_idx = {g: i for i, g in enumerate(group_list)}
-        cell_priority = np.zeros(n_cells, dtype=np.int16)
+        cpc = max(1, self.clusters_per_cell)
+
+        # Track (is_hard_system_or_locked, cluster_weight) so locked/system always stay visible,
+        # while normal/fragmented groups compete by actual cluster coverage inside each cell.
+        cell_hard = np.zeros(n_cells, dtype=np.uint8)
+        cell_weight = np.zeros(n_cells, dtype=np.int64)
 
         for f in files:
             eff_group = f.effective_map_group
             g_idx = group_to_idx[eff_group]
-            prio = GROUP_META[eff_group].priority
+            is_hard = 1 if eff_group in (FileGroup.LOCKED_UNMOVABLE, FileGroup.SYSTEM_MFT) else 0
             for ext in f.extents:
                 if ext.length <= 0 or ext.lcn < 0:
                     continue
+                ext_end = ext.lcn + ext.length
                 c_start = self.lcn_to_cell(ext.lcn)
-                c_end = self.lcn_to_cell(ext.lcn + ext.length - 1)
+                c_end = self.lcn_to_cell(ext_end - 1)
                 for c in range(c_start, c_end + 1):
                     lst = self.cell_to_files.setdefault(c, [])
                     if not lst or lst[-1].file_id != f.file_id:
                         lst.append(f)
-                    if prio >= cell_priority[c]:
-                        cell_priority[c] = prio
+
+                    cell_lcn_s = c * cpc
+                    cell_lcn_e = cell_lcn_s + cpc
+                    ov = min(ext_end, cell_lcn_e) - max(ext.lcn, cell_lcn_s)
+                    if ov <= 0:
+                        ov = 1
+
+                    if is_hard:
+                        if not cell_hard[c] or ov >= cell_weight[c]:
+                            cell_hard[c] = 1
+                            cell_weight[c] = ov
+                            self.cell_group[c] = g_idx
+                            self.cell_file_id[c] = f.file_id
+                    elif not cell_hard[c] and ov >= cell_weight[c]:
+                        cell_weight[c] = ov
                         self.cell_group[c] = g_idx
                         self.cell_file_id[c] = f.file_id
 
@@ -155,6 +174,7 @@ class DiskMapGrid:
         """Incrementally update only the cells touched by a single moved file (< 0.1 ms)."""
         group_list = list(FileGroup)
         group_to_idx = {g: i for i, g in enumerate(group_list)}
+        cpc = max(1, self.clusters_per_cell)
         touched: set[int] = set()
 
         for ext in old_extents:
@@ -190,12 +210,21 @@ class DiskMapGrid:
                 self.cell_file_id[c] = -1
                 self.cell_occupancy[c] = 0.0
             else:
+                cell_lcn_s = c * cpc
+                cell_lcn_e = cell_lcn_s + cpc
                 best_f = lst[0]
-                best_prio = -1
+                best_hard = -1
+                best_weight = -1
                 for item in lst:
-                    prio = GROUP_META[item.effective_map_group].priority
-                    if prio >= best_prio:
-                        best_prio = prio
+                    eff = item.effective_map_group
+                    hard = 1 if eff in (FileGroup.LOCKED_UNMOVABLE, FileGroup.SYSTEM_MFT) else 0
+                    ov = 0
+                    for ext in item.extents:
+                        if ext.lcn < cell_lcn_e and (ext.lcn + ext.length) > cell_lcn_s:
+                            ov += min(ext.lcn + ext.length, cell_lcn_e) - max(ext.lcn, cell_lcn_s)
+                    if (hard, ov) >= (best_hard, best_weight):
+                        best_hard = hard
+                        best_weight = ov
                         best_f = item
                 self.cell_group[c] = group_to_idx[best_f.effective_map_group]
                 self.cell_file_id[c] = best_f.file_id

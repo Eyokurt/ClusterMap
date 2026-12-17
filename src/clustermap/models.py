@@ -386,6 +386,7 @@ class MoveMode(str, Enum):
 class DefragMode(str, Enum):
     """Full disk optimization strategy."""
 
+    SMART_3PHASE = "SMART_3PHASE"
     ZONE_PACK_GROUPS = "ZONE_PACK_GROUPS"
     FRAGMENTED_ONLY = "FRAGMENTED_ONLY"
 
@@ -422,3 +423,4 @@ class DefragProgress:
     is_paused: bool = False
     moved_file: FileEntry | None = None
     old_extents: list[Extent] | None = None
+    phase_label: str = ""
