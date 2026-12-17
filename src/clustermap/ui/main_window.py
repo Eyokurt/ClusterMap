@@ -494,6 +494,24 @@ class MainWindow(QMainWindow):
         else:
             self._speed_panel.update_estimate(self._last_placed_estimate)
 
+    def _selected_move_mode(self) -> MoveMode:
+        raw = self._mode_combo.currentData()
+        if isinstance(raw, MoveMode):
+            return raw
+        try:
+            return MoveMode(str(raw))
+        except ValueError:
+            return MoveMode.EVACUATE_AND_PLACE
+
+    def _selected_defrag_mode(self) -> DefragMode:
+        raw = self._defrag_mode_combo.currentData()
+        if isinstance(raw, DefragMode):
+            return raw
+        try:
+            return DefragMode(str(raw))
+        except ValueError:
+            return DefragMode.SMART_3PHASE
+
     def _on_drop_requested(self, payload: dict, target_lcn: int, row: int, col: int) -> None:
         if self._backend is None or self._backend.volume_info is None:
             return
@@ -506,9 +524,7 @@ class MainWindow(QMainWindow):
             return
 
         label = str(payload.get("label", "Seçim"))
-        mode = self._mode_combo.currentData()
-        if not isinstance(mode, MoveMode):
-            mode = MoveMode.EVACUATE_AND_PLACE
+        mode = self._selected_move_mode()
 
         self._status_lbl.setText(f"Yerleştiriliyor: {label} -> Satır {row}, Sütun {col}...")
         self._progress_bar.setVisible(True)
@@ -590,11 +606,10 @@ class MainWindow(QMainWindow):
         self._progress_bar.setRange(0, 100)
         self._progress_bar.setValue(0)
 
-        selected_mode = self._defrag_mode_combo.currentData()
-        if target_files is not None or not isinstance(selected_mode, DefragMode):
+        if target_files is not None:
             mode = DefragMode.FRAGMENTED_ONLY
         else:
-            mode = selected_mode
+            mode = self._selected_defrag_mode()
 
         clusters_per_row = (
             self._grid.cols * self._grid.clusters_per_cell if self._grid is not None else 0

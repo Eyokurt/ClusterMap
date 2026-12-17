@@ -91,9 +91,17 @@ def _find_next_obstacle_free_span(
     if min_len <= 0 or max_len < min_len or cursor >= total_clusters:
         return (-1, 0)
     pos = max(0, cursor)
-    for os_s, os_e in obstacles:
-        if os_e <= pos:
-            continue
+    # Binary search for the first obstacle with end > pos
+    lo, hi = 0, len(obstacles)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if obstacles[mid][1] <= pos:
+            lo = mid + 1
+        else:
+            hi = mid
+
+    for idx in range(lo, len(obstacles)):
+        os_s, os_e = obstacles[idx]
         if os_s > pos:
             avail = min(total_clusters, os_s) - pos
             if avail >= min_len:
@@ -178,12 +186,17 @@ class FreeSpaceIndex:
         if length <= 0 or not self.intervals:
             return -1
 
+        n = len(self.intervals)
+        idx = bisect_left(self._starts, preferred_lcn)
+        left = idx - 1
+        right = idx
         best_lcn = -1
         best_dist = 10**18
-        for s, e in self.intervals:
-            if (e - s) < length:
-                continue
 
+        def _check_interval(s: int, e: int) -> None:
+            nonlocal best_lcn, best_dist
+            if (e - s) < length:
+                return
             if forbidden_range is not None:
                 f_start, f_end = forbidden_range
                 candidates: list[int] = []
@@ -202,11 +215,30 @@ class FreeSpaceIndex:
 
             for cand in candidates:
                 dist = abs(cand - preferred_lcn)
-                if dist < best_dist:
+                if dist < best_dist or (dist == best_dist and (best_lcn < 0 or cand < best_lcn)):
                     best_dist = dist
                     best_lcn = cand
-                    if dist == 0:
-                        return cand
+
+        while left >= 0 or right < n:
+            if left >= 0:
+                ls, le = self.intervals[left]
+                if best_dist < 10**18 and (le - length) <= (preferred_lcn - best_dist):
+                    left = -1
+                else:
+                    _check_interval(ls, le)
+                    if best_dist == 0:
+                        return best_lcn
+                    left -= 1
+
+            if right < n:
+                rs, re = self.intervals[right]
+                if best_dist < 10**18 and (rs - preferred_lcn) > best_dist:
+                    right = n
+                else:
+                    _check_interval(rs, re)
+                    if best_dist == 0:
+                        return best_lcn
+                    right += 1
 
         return best_lcn
 
@@ -1329,7 +1361,16 @@ class ZoneOptimizerExecutor:
     def _advance_past_locked(
         locked_intervals: list[tuple[int, int]], cursor: int, length: int
     ) -> int:
-        for ls, le in locked_intervals:
+        lo, hi = 0, len(locked_intervals)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if locked_intervals[mid][1] <= cursor:
+                lo = mid + 1
+            else:
+                hi = mid
+
+        for idx in range(lo, len(locked_intervals)):
+            ls, le = locked_intervals[idx]
             if ls >= cursor + length:
                 break
             if le > cursor:

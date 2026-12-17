@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 
 from clustermap.defrag_engine import PlacementPlanner
 from clustermap.disk_backend import SimulatedHddBackend
-from clustermap.models import FileGroup, MoveMode
+from clustermap.models import DefragMode, FileGroup, MoveMode
 from clustermap.ui.main_window import MainWindow
 from clustermap.ui.theme import APP_QSS
 
@@ -59,3 +59,28 @@ def test_ui_smoke_and_screenshot(tmp_path: Path) -> None:
     assert out_path.exists() and out_path.stat().st_size > 10_000
 
     win.close()
+
+
+def test_combo_enum_selection_resolves_all_defrag_and_move_modes() -> None:
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+
+    for idx in range(win._defrag_mode_combo.count()):
+        win._defrag_mode_combo.setCurrentIndex(idx)
+        expected = DefragMode(str(win._defrag_mode_combo.currentData()))
+        assert win._selected_defrag_mode() == expected
+
+    win._defrag_mode_combo.setCurrentIndex(0)
+    assert win._selected_defrag_mode() == DefragMode.SMART_3PHASE
+    win._defrag_mode_combo.setCurrentIndex(1)
+    assert win._selected_defrag_mode() == DefragMode.ZONE_PACK_GROUPS
+    win._defrag_mode_combo.setCurrentIndex(2)
+    assert win._selected_defrag_mode() == DefragMode.FRAGMENTED_ONLY
+
+    for idx in range(win._mode_combo.count()):
+        win._mode_combo.setCurrentIndex(idx)
+        expected_m = MoveMode(str(win._mode_combo.currentData()))
+        assert win._selected_move_mode() == expected_m
+
+    win.close()
+    app.processEvents()

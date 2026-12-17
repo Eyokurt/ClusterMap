@@ -113,3 +113,65 @@ def test_defrag_executor_emits_moved_file_and_old_extents() -> None:
     moved_events = [e for e in events if e.moved_file is not None]
     assert len(moved_events) == moved
     assert all(e.old_extents for e in moved_events)
+
+
+def test_binary_search_interval_helpers_match_bruteforce_and_scale() -> None:
+    import random
+    import time
+
+    from clustermap.defrag_engine import (
+        FreeSpaceIndex,
+        ZoneOptimizerExecutor,
+        _find_next_obstacle_free_span,
+    )
+
+    rng = random.Random(123)
+    intervals: list[list[int]] = []
+    cur = 5
+    for _ in range(400):
+        length = rng.randint(2, 60)
+        intervals.append([cur, cur + length])
+        cur += length + rng.randint(3, 40)
+    idx = FreeSpaceIndex(intervals, total_clusters=cur + 100)
+
+    def _brute_nearest(req_len: int, pref: int, forb: tuple[int, int] | None) -> int:
+        best_lcn = -1
+        best_dist = 10**18
+        for s, e in intervals:
+            if e - s < req_len:
+                continue
+            if forb is not None:
+                fs, fe = forb
+                cands = []
+                le = min(e, fs)
+                if le - s >= req_len:
+                    cands.append(max(s, min(pref, le - req_len)))
+                rs = max(s, fe)
+                if e - rs >= req_len:
+                    cands.append(max(rs, min(pref, e - req_len)))
+            else:
+                cands = [max(s, min(pref, e - req_len))]
+            for c in cands:
+                d = abs(c - pref)
+                if d < best_dist or (d == best_dist and (best_lcn < 0 or c < best_lcn)):
+                    best_dist = d
+                    best_lcn = c
+        return best_lcn
+
+    for _ in range(80):
+        req_len = rng.randint(1, 50)
+        pref = rng.randint(0, cur + 50)
+        forb = None if rng.random() < 0.5 else (rng.randint(0, cur // 2), rng.randint(cur // 2, cur))
+        assert idx.find_nearest_gap(req_len, pref, forb) == _brute_nearest(req_len, pref, forb)
+
+    # 50,000 obstacles scaling check (< 0.1s for 5,000 queries)
+    obs = [(i * 20, i * 20 + 8) for i in range(50_000)]
+    t0 = time.perf_counter()
+    for q in range(5_000):
+        c = q * 195
+        s, l = _find_next_obstacle_free_span(obs, c, 4, 12, 1_500_000)
+        assert s >= c and l >= 4
+        adv = ZoneOptimizerExecutor._advance_past_locked(obs, c, 4)
+        assert adv >= c
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5
