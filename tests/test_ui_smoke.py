@@ -121,5 +121,19 @@ def test_transfer_animation_renders_arcs_trails_and_stops_when_idle(tmp_path: Pa
     assert mw._transfer_trails == []
     assert not mw._anim_timer.isActive()
 
+    # Verify TreeSize top-level folder legend & mode toggle
+    lp = win._legend_panel
+    assert lp._mode == "folders"
+    assert lp._list.count() >= 4
+    first_item = lp._list.item(0)
+    assert first_item is not None
+    lp._on_item_clicked(first_item)
+    assert mw._focused_folder is not None
+
+    lp.set_view_mode("types")
+    assert lp._mode == "types"
+    assert mw._color_mode == "types"
+    assert mw._focused_folder is None
+
     win.close()
     app.processEvents()

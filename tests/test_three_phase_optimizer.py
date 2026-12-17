@@ -9,7 +9,16 @@ import numpy as np
 from clustermap.defrag_engine import SmartThreePhaseOptimizer, _unpack_bitmap_array
 from clustermap.disk_backend import SimulatedHddBackend
 from clustermap.map_projection import DiskMapGrid
-from clustermap.models import Extent, FileEntry, FileGroup, ProblematicFile, get_top_level_folder, is_recycle_bin_path
+from clustermap.models import (
+    Extent,
+    FileEntry,
+    FileGroup,
+    ProblematicFile,
+    build_top_folder_stats,
+    get_top_level_display_name,
+    get_top_level_folder,
+    is_recycle_bin_path,
+)
 
 
 def test_three_phase_optimizer_puts_large_outer_and_conserves_clusters() -> None:
@@ -167,16 +176,35 @@ def test_get_top_level_folder_variants() -> None:
     assert get_top_level_folder("SIM:/Videos/2026/clip.mp4") == r"sim:\videos"
     assert get_top_level_folder(r"D:\loose_root_archive.iso") == ""
     assert get_top_level_folder(r"D:\top_file.txt") == ""
+    assert get_top_level_display_name(r"D:\GTA6\bin\game.exe") == "GTA6"
+    assert get_top_level_display_name(r"D:\loose.iso") == "(Kök Dosyalar)"
 
 
-def test_three_phase_groups_small_top_folders_by_dominant_category_without_splitting() -> None:
+def test_build_top_folder_stats_and_folder_color_mode() -> None:
+    backend = SimulatedHddBackend()
+    backend.scan()
+    stats = build_top_folder_stats(backend.files)
+    # Normal folders must appear in descending size order before special entries
+    normal = [s for s in stats if not s.is_special]
+    assert len(normal) >= 3
+    assert [s.total_bytes for s in normal] == sorted((s.total_bytes for s in normal), reverse=True)
+    assert any(s.key == "__recycle__" and s.display_name == "$RECYCLE.BIN" for s in stats)
+
+    grid = DiskMapGrid(total_clusters=backend.volume_info.total_clusters, cols=128)
+    grid.project_files(backend.files)
+    rgba_folders = grid.render_rgba(color_mode="folders")
+    rgba_focused = grid.render_rgba(color_mode="folders", focused_folder_key=normal[0].key)
+    assert rgba_folders.shape == (grid.rows, grid.cols, 4)
+    assert not np.array_equal(rgba_folders, rgba_focused)
+
+
+def test_three_phase_groups_top_folders_treesize_order_without_splitting() -> None:
     backend = SimulatedHddBackend()
     vinfo = backend.scan()
-    # Replace files with a controlled set:
-    # 1 large top folder, plus 3 small top folders with mixed extensions:
-    # - SmallVideos (dominant VIDEO_MEDIA, includes a small .txt README)
-    # - SmallDocs (dominant DOCUMENT_CODE)
-    # - SmallApps (dominant EXECUTABLE)
+    # 1 large top folder, plus 3 small top folders:
+    # - SmallVideos: 120 + 15 = 135 clusters (mixed VIDEO_MEDIA + DOCUMENT_CODE)
+    # - SmallApps: 90 clusters
+    # - SmallDocs: 80 clusters
     backend._bitmap.fill(0)
     backend._owner.fill(-1)
     backend._files.clear()
@@ -213,8 +241,8 @@ def test_three_phase_groups_small_top_folders_by_dominant_category_without_split
 
     by_id = {f.file_id: f for f in backend.files}
     # BigGame must be at the outer zone (LCN 0)
-    assert by_id[1].start_lcn < by_id[5].start_lcn
-    # OPTIMAL_ZONE_ORDER: EXECUTABLE < DOCUMENT_CODE < VIDEO_MEDIA
-    assert by_id[5].start_lcn < by_id[4].start_lcn < by_id[2].start_lcn
-    # SmallVideos\notes\readme.txt (DOCUMENT_CODE) must stay adjacent to SmallVideos\clips\part1.mp4 (VIDEO_MEDIA), NOT pulled into SmallDocs!
+    assert by_id[1].start_lcn < by_id[2].start_lcn
+    # TreeSize descending folder size order in inner zone: SmallVideos (135) < SmallApps (90) < SmallDocs (80)
+    assert by_id[2].start_lcn < by_id[5].start_lcn < by_id[4].start_lcn
+    # SmallVideos\notes\readme.txt must stay adjacent to SmallVideos\clips\part1.mp4 without splitting
     assert abs(by_id[3].start_lcn - by_id[2].end_lcn) <= 4 or abs(by_id[2].start_lcn - by_id[3].end_lcn) <= 4

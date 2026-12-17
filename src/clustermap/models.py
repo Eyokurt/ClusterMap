@@ -163,6 +163,140 @@ def get_top_level_folder(path: str) -> str:
     return ""
 
 
+def get_top_level_display_name(path: str) -> str:
+    """Return original-case top-level folder name (e.g. 'GTA6') or '(Kök Dosyalar)'."""
+    parts = [p for p in path.replace("/", "\\").split("\\") if p]
+    if len(parts) >= 3:
+        return parts[1]
+    return "(Kök Dosyalar)"
+
+
+FOLDER_PALETTE_RGB: list[tuple[int, int, int]] = [
+    (56, 189, 248),   # Sky
+    (16, 185, 129),   # Emerald
+    (168, 85, 247),   # Violet
+    (236, 72, 153),   # Pink
+    (234, 179, 8),    # Yellow
+    (20, 184, 166),   # Teal
+    (99, 102, 241),   # Indigo
+    (132, 204, 22),   # Lime
+    (6, 182, 212),    # Cyan
+    (217, 70, 239),   # Fuchsia
+    (245, 158, 11),   # Amber Gold
+    (59, 130, 246),   # Blue
+    (52, 211, 153),   # Mint
+    (192, 132, 252),  # Soft Purple
+    (251, 113, 133),  # Soft Rose
+    (96, 165, 250),   # Steel Blue
+]
+
+
+@dataclass(slots=True)
+class TopFolderStat:
+    """TreeSize-style aggregate statistics for a drive's top-level folder."""
+
+    key: str
+    display_name: str
+    file_count: int
+    total_bytes: int
+    fragmented_count: int
+    share_percent: float
+    rgb: tuple[int, int, int]
+    hex_color: str
+    movable_ids: list[int]
+    is_special: bool = False
+
+
+def build_top_folder_stats(files: list["FileEntry"]) -> list[TopFolderStat]:
+    """Aggregate files by drive top-level folder in descending size order (TreeSize style)."""
+    buckets: dict[str, dict[str, object]] = {}
+    total_used_bytes = 0
+
+    for f in files:
+        total_used_bytes += f.size_bytes
+        if f.is_locked or f.is_system:
+            key = "__system__"
+            disp = "Sistem & Kilitli"
+            special = True
+        elif is_recycle_bin_path(f.path):
+            key = "__recycle__"
+            disp = "$RECYCLE.BIN"
+            special = True
+        else:
+            key = get_top_level_folder(f.path)
+            disp = get_top_level_display_name(f.path) if key else "(Kök Dosyalar)"
+            special = False
+
+        b = buckets.get(key)
+        if b is None:
+            b = {
+                "display_name": disp,
+                "file_count": 0,
+                "total_bytes": 0,
+                "fragmented_count": 0,
+                "movable_ids": [],
+                "is_special": special,
+            }
+            buckets[key] = b
+        b["file_count"] = int(b["file_count"]) + 1
+        b["total_bytes"] = int(b["total_bytes"]) + f.size_bytes
+        if f.is_fragmented:
+            b["fragmented_count"] = int(b["fragmented_count"]) + 1
+        if not f.is_locked and not f.is_system:
+            cast_ids: list[int] = b["movable_ids"]  # type: ignore[assignment]
+            cast_ids.append(f.file_id)
+
+    normal_items = [
+        (k, b) for k, b in buckets.items() if not bool(b["is_special"])
+    ]
+    special_items = [
+        (k, b) for k, b in buckets.items() if bool(b["is_special"])
+    ]
+    normal_items.sort(key=lambda kv: (-int(kv[1]["total_bytes"]), str(kv[1]["display_name"]).lower()))
+    special_items.sort(key=lambda kv: (-int(kv[1]["total_bytes"]), str(kv[1]["display_name"]).lower()))
+
+    denom = max(1, total_used_bytes)
+    stats: list[TopFolderStat] = []
+    for idx, (k, b) in enumerate(normal_items):
+        rgb = FOLDER_PALETTE_RGB[idx % len(FOLDER_PALETTE_RGB)]
+        hex_c = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+        sz = int(b["total_bytes"])
+        stats.append(
+            TopFolderStat(
+                key=k,
+                display_name=str(b["display_name"]),
+                file_count=int(b["file_count"]),
+                total_bytes=sz,
+                fragmented_count=int(b["fragmented_count"]),
+                share_percent=(sz / denom) * 100.0,
+                rgb=rgb,
+                hex_color=hex_c,
+                movable_ids=list(b["movable_ids"]),  # type: ignore[arg-type]
+                is_special=False,
+            )
+        )
+
+    for k, b in special_items:
+        rgb = (225, 29, 72) if k == "__system__" else (100, 116, 139)
+        hex_c = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+        sz = int(b["total_bytes"])
+        stats.append(
+            TopFolderStat(
+                key=k,
+                display_name=str(b["display_name"]),
+                file_count=int(b["file_count"]),
+                total_bytes=sz,
+                fragmented_count=int(b["fragmented_count"]),
+                share_percent=(sz / denom) * 100.0,
+                rgb=rgb,
+                hex_color=hex_c,
+                movable_ids=list(b["movable_ids"]),  # type: ignore[arg-type]
+                is_special=True,
+            )
+        )
+    return stats
+
+
 def classify_file(path: str, is_system: bool = False, is_locked: bool = False) -> FileGroup:
     """Classify a file into a FileGroup based on path, system flags, and extension."""
     lower = path.lower()

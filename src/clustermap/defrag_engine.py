@@ -1758,10 +1758,9 @@ class SmartThreePhaseOptimizer:
         if not movable:
             return (0, [])
 
-        # Group by top-level drive folder (e.g. D:\Games) and subfolder to keep folder trees intact
+        # Group by top-level drive folder (e.g. D:\GTA6) and subfolder (TreeSize order)
         top_folder_clusters: dict[str, int] = {}
         subfolder_clusters: dict[str, int] = {}
-        top_folder_group_weights: dict[str, dict[FileGroup, int]] = {}
         file_top: dict[int, str] = {}
         file_sub: dict[int, str] = {}
         for f in movable:
@@ -1772,14 +1771,6 @@ class SmartThreePhaseOptimizer:
             subfolder_clusters[sub_d] = subfolder_clusters.get(sub_d, 0) + f.cluster_count
             if top_d:
                 top_folder_clusters[top_d] = top_folder_clusters.get(top_d, 0) + f.cluster_count
-                gw = top_folder_group_weights.setdefault(top_d, {})
-                gw[f.group] = gw.get(f.group, 0) + f.cluster_count
-
-        top_folder_dominant_group: dict[str, FileGroup] = {
-            top_d: max(gw.items(), key=lambda kv: kv[1])[0]
-            for top_d, gw in top_folder_group_weights.items()
-            if gw
-        }
 
         total_movable_bytes = sum(f.size_bytes for f in movable)
         large_thresh_bytes = max(
@@ -1797,37 +1788,22 @@ class SmartThreePhaseOptimizer:
             else:
                 small_files.append(f)
 
-        group_rank: dict[FileGroup, int] = {g: i for i, g in enumerate(OPTIMAL_ZONE_ORDER)}
-
         def _top_weight(f: FileEntry) -> int:
             top_d = file_top[f.file_id]
             return top_folder_clusters[top_d] if top_d else f.cluster_count
 
-        def _dominant_group(f: FileEntry) -> FileGroup:
-            top_d = file_top[f.file_id]
-            return top_folder_dominant_group.get(top_d, f.group) if top_d else f.group
+        def _treesize_key(f: FileEntry) -> tuple[int, str, int, str, int, str]:
+            return (
+                -_top_weight(f),
+                file_top[f.file_id],
+                -subfolder_clusters.get(file_sub[f.file_id], 0),
+                file_sub[f.file_id],
+                -f.cluster_count,
+                f.name.lower(),
+            )
 
-        large_files.sort(
-            key=lambda f: (
-                -_top_weight(f),
-                file_top[f.file_id],
-                -subfolder_clusters.get(file_sub[f.file_id], 0),
-                file_sub[f.file_id],
-                -f.cluster_count,
-                f.name.lower(),
-            )
-        )
-        small_files.sort(
-            key=lambda f: (
-                group_rank.get(_dominant_group(f), len(OPTIMAL_ZONE_ORDER)),
-                -_top_weight(f),
-                file_top[f.file_id],
-                -subfolder_clusters.get(file_sub[f.file_id], 0),
-                file_sub[f.file_id],
-                -f.cluster_count,
-                f.name.lower(),
-            )
-        )
+        large_files.sort(key=_treesize_key)
+        small_files.sort(key=_treesize_key)
 
         big_zone_clusters = sum(f.cluster_count for f in large_files)
         big_zone_end = min(
@@ -2160,8 +2136,8 @@ class SmartThreePhaseOptimizer:
         if disconnected or (cancel_event and cancel_event.is_set()):
             return (moved_count, errors)
 
-        # --- PHASE 3: Compact small top-level folders by dominant category in inner zone ---
-        phase3 = "Faz 3/3 · Küçük Üst Klasörler Kategorilere Göre Sıralanıyor"
+        # --- PHASE 3: Compact small top-level folders in TreeSize order in inner zone ---
+        phase3 = "Faz 3/3 · Küçük Üst Klasörler Boyut Sırasıyla İç Bölgeye Diziliyor"
         suffix_small = [0] * (len(small_files) + 1)
         for i in range(len(small_files) - 1, -1, -1):
             suffix_small[i] = suffix_small[i + 1] + small_files[i].cluster_count
@@ -2171,22 +2147,22 @@ class SmartThreePhaseOptimizer:
             if next_row + suffix_small[0] <= total_clusters:
                 cursor = next_row
 
-        prev_small_grp: FileGroup | None = None
+        prev_small_top: str | None = None
         for idx, f in enumerate(small_files):
             if check_pause_cancel(f.path, f.start_lcn, phase3) or disconnected:
                 break
 
-            dom_grp = _dominant_group(f)
+            cur_top = file_top[f.file_id] or file_sub[f.file_id]
             if (
-                prev_small_grp is not None
-                and dom_grp != prev_small_grp
+                prev_small_top is not None
+                and cur_top != prev_small_top
                 and clusters_per_row > 0
                 and cursor % clusters_per_row != 0
             ):
                 next_row = ((cursor // clusters_per_row) + 1) * clusters_per_row
                 if next_row + suffix_small[idx] <= total_clusters:
                     cursor = next_row
-            prev_small_grp = dom_grp
+            prev_small_top = cur_top
 
             cl = f.cluster_count
             placed_ok = False

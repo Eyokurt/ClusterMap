@@ -127,7 +127,7 @@ class MainWindow(QMainWindow):
         self._defrag_mode_combo.addItem("Grupları Diz (Optimize)", DefragMode.ZONE_PACK_GROUPS)
         self._defrag_mode_combo.addItem("Hızlı (Parçalılar)", DefragMode.FRAGMENTED_ONLY)
         self._defrag_mode_combo.setToolTip(
-            "3 Fazlı Akıllı: Büyük üst klasörleri 64 MB dilimlerle dış halkaya yazar, küçük üst klasörleri ise baskın kategorilerine göre iç bölgede yan yana sıralar.\n"
+            "3 Fazlı Akıllı: Büyük üst klasörleri 64 MB dilimlerle dış halkaya yazar, küçük üst klasörleri ise TreeSize boyut sırasıyla iç bölgede yan yana dizerek birleştirir.\n"
             "Grupları Diz: Tüm dosyaları gruplarına göre dış halkadan içeriye sıkıştırır.\n"
             "Hızlı: Yalnızca parçalı dosyaları tek parça haline getirir."
         )
@@ -266,6 +266,8 @@ class MainWindow(QMainWindow):
 
         self._legend_panel = GroupLegendPanel()
         self._legend_panel.group_focused.connect(self._map_widget.set_focused_group)
+        self._legend_panel.folder_focused.connect(self._map_widget.set_focused_folder)
+        self._legend_panel.color_mode_changed.connect(self._map_widget.set_color_mode)
 
         r_layout.addWidget(self._speed_panel)
         r_layout.addWidget(self._legend_panel, 1)

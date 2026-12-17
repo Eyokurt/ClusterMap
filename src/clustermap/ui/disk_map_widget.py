@@ -28,6 +28,7 @@ from clustermap.models import (
     GROUP_META,
     PlacementSpeedEstimate,
     VolumeInfo,
+    get_top_level_display_name,
 )
 from clustermap.speed_model import HddSpeedModel
 from clustermap.ui.group_legend_panel import MIME_SELECTION
@@ -54,7 +55,9 @@ class DiskMapWidget(QWidget):
         self._grid: DiskMapGrid | None = None
         self._volume_info: VolumeInfo | None = None
         self._speed_model = HddSpeedModel()
+        self._color_mode: str = "folders"
         self._focused_group: FileGroup | None = None
+        self._focused_folder: str | None = None
         self._selected_files: list[FileEntry] = []
         self._file_by_id: dict[int, FileEntry] = {}
 
@@ -107,8 +110,17 @@ class DiskMapWidget(QWidget):
         self._file_by_id = {f.file_id: f for f in files}
         self.rebuild_image()
 
+    def set_color_mode(self, mode: str) -> None:
+        if mode in ("folders", "types"):
+            self._color_mode = mode
+            self.rebuild_image()
+
     def set_focused_group(self, group: FileGroup | None) -> None:
         self._focused_group = group
+        self.rebuild_image()
+
+    def set_focused_folder(self, folder_key: str | None) -> None:
+        self._focused_folder = folder_key
         self.rebuild_image()
 
     def set_selected_files(self, files: list[FileEntry]) -> None:
@@ -201,6 +213,8 @@ class DiskMapWidget(QWidget):
             focused_group=self._focused_group,
             watcher_added_cells=added_alpha if added_alpha else None,
             watcher_freed_cells=freed_alpha if freed_alpha else None,
+            color_mode=self._color_mode,
+            focused_folder_key=self._focused_folder,
         )
         self._rgba_buf = np.ascontiguousarray(rgba)
         h, w, _ = self._rgba_buf.shape
@@ -674,11 +688,12 @@ class DiskMapWidget(QWidget):
                 if files:
                     top_f = files[0]
                     grp_label = GROUP_META[top_f.effective_map_group].label_tr
+                    top_dir_name = get_top_level_display_name(top_f.path)
                     extra = f" (+{len(files) - 1} dosya)" if len(files) > 1 else ""
                     tip = (
                         f"Satır {row} · Sütun {col} | LCN {lcn_s:,}–{lcn_e:,}\n"
                         f"{top_f.name}{extra}\n"
-                        f"Grup: {grp_label} · {top_f.fragment_count} parça · {format_bytes(top_f.size_bytes)}\n"
+                        f"Üst Klasör: {top_dir_name} · {grp_label} · {top_f.fragment_count} parça · {format_bytes(top_f.size_bytes)}\n"
                         f"Bölge Hızı: ~{mb_s:.1f} MB/s"
                     )
                 else:

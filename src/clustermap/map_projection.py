@@ -7,7 +7,15 @@ import math
 
 import numpy as np
 
-from clustermap.models import Extent, FileEntry, FileGroup, GROUP_META
+from clustermap.models import (
+    Extent,
+    FileEntry,
+    FileGroup,
+    GROUP_META,
+    build_top_folder_stats,
+    get_top_level_folder,
+    is_recycle_bin_path,
+)
 
 _POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint16)
 
@@ -23,9 +31,12 @@ class DiskMapGrid:
     clusters_per_cell: int = field(init=False)
     cell_occupancy: np.ndarray = field(init=False)
     cell_group: np.ndarray = field(init=False)
+    cell_folder_idx: np.ndarray = field(init=False)
     cell_file_id: np.ndarray = field(init=False)
     cell_to_files: dict[int, list[FileEntry]] = field(default_factory=dict, init=False)
     file_by_id: dict[int, FileEntry] = field(default_factory=dict, init=False)
+    folder_key_to_idx: dict[str, int] = field(default_factory=dict, init=False)
+    folder_palette_rgb: list[tuple[int, int, int]] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
         self._recompute_geometry()
@@ -46,8 +57,11 @@ class DiskMapGrid:
         n_cells = self.rows * self.cols
         self.cell_occupancy = np.zeros(n_cells, dtype=np.float32)
         self.cell_group = np.zeros(n_cells, dtype=np.uint8)
+        self.cell_folder_idx = np.zeros(n_cells, dtype=np.uint16)
         self.cell_file_id = np.full(n_cells, -1, dtype=np.int32)
         self.cell_to_files.clear()
+        self.folder_key_to_idx.clear()
+        self.folder_palette_rgb = [(71, 85, 105)]
 
     def reconfigure(self, total_clusters: int, cols: int) -> None:
         self.total_clusters = total_clusters
@@ -121,13 +135,29 @@ class DiskMapGrid:
         reshaped = bits.reshape((self.total_cells, self.clusters_per_cell))
         self.cell_occupancy = reshaped.mean(axis=1, dtype=np.float32)
 
+    @staticmethod
+    def _file_folder_key(f: FileEntry) -> str:
+        if f.is_locked or f.is_system:
+            return "__system__"
+        if is_recycle_bin_path(f.path):
+            return "__recycle__"
+        return get_top_level_folder(f.path)
+
     def project_files(self, files: list[FileEntry]) -> None:
         """Project all file extents onto the 2D grid by dominant cluster coverage."""
         n_cells = self.total_cells
         self.cell_group.fill(0)
+        self.cell_folder_idx.fill(0)
         self.cell_file_id.fill(-1)
         self.cell_to_files.clear()
         self.file_by_id = {f.file_id: f for f in files}
+
+        stats = build_top_folder_stats(files)
+        self.folder_key_to_idx = {}
+        self.folder_palette_rgb = [(71, 85, 105)]
+        for st in stats:
+            self.folder_key_to_idx[st.key] = len(self.folder_palette_rgb)
+            self.folder_palette_rgb.append(st.rgb)
 
         group_list = list(FileGroup)
         group_to_idx = {g: i for i, g in enumerate(group_list)}
@@ -141,6 +171,7 @@ class DiskMapGrid:
         for f in files:
             eff_group = f.effective_map_group
             g_idx = group_to_idx[eff_group]
+            f_idx = self.folder_key_to_idx.get(self._file_folder_key(f), 0)
             is_hard = 1 if eff_group in (FileGroup.LOCKED_UNMOVABLE, FileGroup.SYSTEM_MFT) else 0
             for ext in f.extents:
                 if ext.length <= 0 or ext.lcn < 0:
@@ -164,10 +195,12 @@ class DiskMapGrid:
                             cell_hard[c] = 1
                             cell_weight[c] = ov
                             self.cell_group[c] = g_idx
+                            self.cell_folder_idx[c] = f_idx
                             self.cell_file_id[c] = f.file_id
                     elif not cell_hard[c] and ov >= cell_weight[c]:
                         cell_weight[c] = ov
                         self.cell_group[c] = g_idx
+                        self.cell_folder_idx[c] = f_idx
                         self.cell_file_id[c] = f.file_id
 
     def update_moved_file(self, file_entry: FileEntry, old_extents: list[Extent]) -> None:
@@ -207,6 +240,7 @@ class DiskMapGrid:
             lst = self.cell_to_files.get(c)
             if not lst:
                 self.cell_group[c] = 0
+                self.cell_folder_idx[c] = 0
                 self.cell_file_id[c] = -1
                 self.cell_occupancy[c] = 0.0
             else:
@@ -227,6 +261,7 @@ class DiskMapGrid:
                         best_weight = ov
                         best_f = item
                 self.cell_group[c] = group_to_idx[best_f.effective_map_group]
+                self.cell_folder_idx[c] = self.folder_key_to_idx.get(self._file_folder_key(best_f), 0)
                 self.cell_file_id[c] = best_f.file_id
                 if self.cell_occupancy[c] < 0.5:
                     self.cell_occupancy[c] = 1.0
@@ -252,6 +287,8 @@ class DiskMapGrid:
         focused_group: FileGroup | None = None,
         watcher_added_cells: dict[int, float] | None = None,
         watcher_freed_cells: dict[int, float] | None = None,
+        color_mode: str = "types",
+        focused_folder_key: str | None = None,
     ) -> np.ndarray:
         """Render (rows, cols, 4) uint8 RGBA image for fast Qt QImage display."""
         group_list = list(FileGroup)
@@ -262,6 +299,26 @@ class DiskMapGrid:
 
         # Base colors from mapped file groups
         img = lut[self.cell_group].copy()
+
+        # In TreeSize top-level folder mode, color non-status occupied cells by their top-level folder
+        if color_mode == "folders" and len(self.folder_palette_rgb) > 1:
+            f_lut = np.zeros((len(self.folder_palette_rgb), 4), dtype=np.uint8)
+            for f_idx, (r, g, b) in enumerate(self.folder_palette_rgb):
+                f_lut[f_idx] = [r, g, b, 255]
+            free_idx = group_list.index(FileGroup.FREE)
+            sys_idx = group_list.index(FileGroup.SYSTEM_MFT)
+            lock_idx = group_list.index(FileGroup.LOCKED_UNMOVABLE)
+            frag_idx = group_list.index(FileGroup.FRAGMENTED)
+            folder_mask = (
+                (self.cell_folder_idx > 0)
+                & (self.cell_folder_idx < len(self.folder_palette_rgb))
+                & (self.cell_group != free_idx)
+                & (self.cell_group != sys_idx)
+                & (self.cell_group != lock_idx)
+                & (self.cell_group != frag_idx)
+            )
+            if np.any(folder_mask):
+                img[folder_mask] = f_lut[self.cell_folder_idx[folder_mask]]
 
         # Where bitmap reports occupied clusters but no file extent was mapped yet, show OTHER
         unmapped_used = (self.cell_group == 0) & (self.cell_occupancy > 0.02)
@@ -275,8 +332,12 @@ class DiskMapGrid:
             factor = 0.55 + 0.45 * self.cell_occupancy[partial, None]
             img[partial, :3] = np.clip(img[partial, :3].astype(np.float32) * factor, 0, 255).astype(np.uint8)
 
-        # Dim non-matching groups when a legend filter is active
-        if focused_group is not None and focused_group != FileGroup.FREE:
+        # Dim non-matching items when a legend filter is active
+        if color_mode == "folders" and focused_folder_key is not None:
+            target_fidx = self.folder_key_to_idx.get(focused_folder_key, -1)
+            non_match = (self.cell_folder_idx != target_fidx) & (self.cell_group != 0)
+            img[non_match, :3] = (img[non_match, :3].astype(np.float32) * 0.22).astype(np.uint8)
+        elif focused_group is not None and focused_group != FileGroup.FREE:
             target_idx = group_list.index(focused_group)
             non_match = (self.cell_group != target_idx) & (self.cell_group != 0)
             img[non_match, :3] = (img[non_match, :3].astype(np.float32) * 0.25).astype(np.uint8)
