@@ -9,7 +9,7 @@ import numpy as np
 from clustermap.defrag_engine import SmartThreePhaseOptimizer, _unpack_bitmap_array
 from clustermap.disk_backend import SimulatedHddBackend
 from clustermap.map_projection import DiskMapGrid
-from clustermap.models import Extent, FileEntry, FileGroup, ProblematicFile, is_recycle_bin_path
+from clustermap.models import Extent, FileEntry, FileGroup, ProblematicFile, get_top_level_folder, is_recycle_bin_path
 
 
 def test_three_phase_optimizer_puts_large_outer_and_conserves_clusters() -> None:
@@ -160,3 +160,61 @@ def test_dominant_volume_cell_coloring() -> None:
     )
     grid.project_files([tiny_frag, big_game, locked])
     assert group_list[int(grid.cell_group[0])] == FileGroup.LOCKED_UNMOVABLE
+
+
+def test_get_top_level_folder_variants() -> None:
+    assert get_top_level_folder(r"D:\GTA6\bin\game.exe") == r"d:\gta6"
+    assert get_top_level_folder("SIM:/Videos/2026/clip.mp4") == r"sim:\videos"
+    assert get_top_level_folder(r"D:\loose_root_archive.iso") == ""
+    assert get_top_level_folder(r"D:\top_file.txt") == ""
+
+
+def test_three_phase_groups_small_top_folders_by_dominant_category_without_splitting() -> None:
+    backend = SimulatedHddBackend()
+    vinfo = backend.scan()
+    # Replace files with a controlled set:
+    # 1 large top folder, plus 3 small top folders with mixed extensions:
+    # - SmallVideos (dominant VIDEO_MEDIA, includes a small .txt README)
+    # - SmallDocs (dominant DOCUMENT_CODE)
+    # - SmallApps (dominant EXECUTABLE)
+    backend._bitmap.fill(0)
+    backend._owner.fill(-1)
+    backend._files.clear()
+    backend._file_by_id.clear()
+
+    bpc = vinfo.bytes_per_cluster
+    custom_specs = [
+        (1, r"SIM:\BigGame\sub1\data.pak", 1200, FileGroup.GAME_ARCHIVE, 150_000),
+        (2, r"SIM:\SmallVideos\clips\part1.mp4", 120, FileGroup.VIDEO_MEDIA, 5_000),
+        (3, r"SIM:\SmallVideos\notes\readme.txt", 15, FileGroup.DOCUMENT_CODE, 42_000),
+        (4, r"SIM:\SmallDocs\src\main.py", 80, FileGroup.DOCUMENT_CODE, 12_000),
+        (5, r"SIM:\SmallApps\bin\tool.exe", 90, FileGroup.EXECUTABLE, 88_000),
+    ]
+    for fid, path, cl, grp, lcn in custom_specs:
+        assert backend._allocate_range(fid, lcn, cl)
+        fe = FileEntry(
+            file_id=fid,
+            path=path,
+            name=path.rsplit("\\", 1)[-1],
+            size_bytes=cl * bpc,
+            cluster_count=cl,
+            extents=[Extent(0, lcn, cl)],
+            group=grp,
+        )
+        backend._files.append(fe)
+        backend._file_by_id[fid] = fe
+
+    moved, errors = SmartThreePhaseOptimizer(backend).run(
+        clusters_per_row=128 * 16,
+        slice_clusters_override=256,
+    )
+    assert moved > 0
+    assert errors == []
+
+    by_id = {f.file_id: f for f in backend.files}
+    # BigGame must be at the outer zone (LCN 0)
+    assert by_id[1].start_lcn < by_id[5].start_lcn
+    # OPTIMAL_ZONE_ORDER: EXECUTABLE < DOCUMENT_CODE < VIDEO_MEDIA
+    assert by_id[5].start_lcn < by_id[4].start_lcn < by_id[2].start_lcn
+    # SmallVideos\notes\readme.txt (DOCUMENT_CODE) must stay adjacent to SmallVideos\clips\part1.mp4 (VIDEO_MEDIA), NOT pulled into SmallDocs!
+    assert abs(by_id[3].start_lcn - by_id[2].end_lcn) <= 4 or abs(by_id[2].start_lcn - by_id[3].end_lcn) <= 4

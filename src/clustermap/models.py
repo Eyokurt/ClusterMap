@@ -155,6 +155,14 @@ def is_recycle_bin_path(path: str) -> bool:
     )
 
 
+def get_top_level_folder(path: str) -> str:
+    """Return normalized drive top-level folder (e.g. 'd:\\gta6') or '' for root-level files."""
+    parts = [p for p in path.replace("/", "\\").split("\\") if p]
+    if len(parts) >= 3:
+        return f"{parts[0]}\\{parts[1]}".lower()
+    return ""
+
+
 def classify_file(path: str, is_system: bool = False, is_locked: bool = False) -> FileGroup:
     """Classify a file into a FileGroup based on path, system flags, and extension."""
     lower = path.lower()

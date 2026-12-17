@@ -127,7 +127,7 @@ class MainWindow(QMainWindow):
         self._defrag_mode_combo.addItem("Grupları Diz (Optimize)", DefragMode.ZONE_PACK_GROUPS)
         self._defrag_mode_combo.addItem("Hızlı (Parçalılar)", DefragMode.FRAGMENTED_ONLY)
         self._defrag_mode_combo.setToolTip(
-            "3 Fazlı Akıllı: Küçükleri uzak boşluğa çeker, büyük klasörleri 64 MB dilimlerle dış halkaya yazar, sonra küçükleri içte sıralar.\n"
+            "3 Fazlı Akıllı: Büyük üst klasörleri 64 MB dilimlerle dış halkaya yazar, küçük üst klasörleri ise baskın kategorilerine göre iç bölgede yan yana sıralar.\n"
             "Grupları Diz: Tüm dosyaları gruplarına göre dış halkadan içeriye sıkıştırır.\n"
             "Hızlı: Yalnızca parçalı dosyaları tek parça haline getirir."
         )
