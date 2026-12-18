@@ -135,13 +135,85 @@ def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
+def _insert_merged_interval(intervals: list[tuple[int, int]], start: int, end: int) -> None:
+    """Insert [start, end) into a sorted, disjoint interval list and coalesce in O(log N)."""
+    if end <= start:
+        return
+    idx = bisect_left(intervals, (start, end))
+    if idx > 0 and intervals[idx - 1][1] >= start:
+        idx -= 1
+        intervals[idx] = (intervals[idx][0], max(intervals[idx][1], end))
+    else:
+        intervals.insert(idx, (start, end))
+    while idx + 1 < len(intervals) and intervals[idx][1] >= intervals[idx + 1][0]:
+        intervals[idx] = (intervals[idx][0], max(intervals[idx][1], intervals[idx + 1][1]))
+        intervals.pop(idx + 1)
+
+
 class FreeSpaceIndex:
-    """Compact sorted interval index of contiguous free cluster runs [start, end)."""
+    """Chunked 2-level interval index of contiguous free cluster runs [start, end)."""
+
+    _BLOCK_SIZE = 512
+    _SPLIT_THRESHOLD = 1024
 
     def __init__(self, intervals: list[list[int]], total_clusters: int) -> None:
-        self.intervals: list[list[int]] = intervals
         self.total_clusters = total_clusters
-        self._starts: list[int] = [iv[0] for iv in intervals]
+        self._blocks: list[list[list[int]]] = []
+        self._block_starts: list[list[int]] = []
+        self._block_mins: list[int] = []
+        self._block_max_end: list[int] = []
+        self._block_max_len: list[int] = []
+        self._count: int = len(intervals)
+
+        for i in range(0, len(intervals), self._BLOCK_SIZE):
+            blk = intervals[i : i + self._BLOCK_SIZE]
+            self._blocks.append(blk)
+            self._block_starts.append([iv[0] for iv in blk])
+            self._block_mins.append(blk[0][0])
+            self._block_max_end.append(blk[-1][1])
+            self._block_max_len.append(max(iv[1] - iv[0] for iv in blk))
+
+    @property
+    def intervals(self) -> list[list[int]]:
+        """Flattened list of all free intervals (for compatibility/inspection)."""
+        return [iv for blk in self._blocks for iv in blk]
+
+    @property
+    def interval_count(self) -> int:
+        return self._count
+
+    @property
+    def max_gap_length(self) -> int:
+        return max(self._block_max_len, default=0)
+
+    def _sync_block(self, b: int) -> None:
+        blk = self._blocks[b]
+        if not blk:
+            self._blocks.pop(b)
+            self._block_starts.pop(b)
+            self._block_mins.pop(b)
+            self._block_max_end.pop(b)
+            self._block_max_len.pop(b)
+            return
+        self._block_mins[b] = self._block_starts[b][0]
+        self._block_max_end[b] = blk[-1][1]
+        self._block_max_len[b] = max(iv[1] - iv[0] for iv in blk)
+
+    def _maybe_split(self, b: int) -> None:
+        blk = self._blocks[b]
+        if len(blk) < self._SPLIT_THRESHOLD:
+            return
+        mid = len(blk) // 2
+        r_blk = blk[mid:]
+        r_starts = self._block_starts[b][mid:]
+        self._blocks[b] = blk[:mid]
+        self._block_starts[b] = self._block_starts[b][:mid]
+        self._blocks.insert(b + 1, r_blk)
+        self._block_starts.insert(b + 1, r_starts)
+        self._block_mins.insert(b + 1, r_starts[0])
+        self._block_max_end.insert(b + 1, r_blk[-1][1])
+        self._block_max_len.insert(b + 1, max(iv[1] - iv[0] for iv in r_blk))
+        self._sync_block(b)
 
     @classmethod
     def from_bitmap_bytes(cls, bitmap_bytes: bytes, total_clusters: int) -> FreeSpaceIndex:
@@ -188,22 +260,23 @@ class FreeSpaceIndex:
         forbidden_range: tuple[int, int] | None = None,
     ) -> int:
         """Find contiguous free gap of `length` clusters closest to `preferred_lcn`."""
-        if length <= 0 or not self.intervals:
+        if length <= 0 or not self._blocks:
             return -1
 
-        n = len(self.intervals)
-        idx = bisect_left(self._starts, preferred_lcn)
-        left = idx - 1
-        right = idx
+        n_blocks = len(self._blocks)
+        b_idx = bisect_left(self._block_mins, preferred_lcn)
+        left_b = b_idx - 1
+        right_b = b_idx
         best_lcn = -1
         best_dist = 10**18
+        has_forb = forbidden_range is not None
+        f_start, f_end = forbidden_range if forbidden_range is not None else (-1, -1)
 
         def _check_interval(s: int, e: int) -> None:
             nonlocal best_lcn, best_dist
             if (e - s) < length:
                 return
-            if forbidden_range is not None:
-                f_start, f_end = forbidden_range
+            if has_forb:
                 candidates: list[int] = []
                 left_end = min(e, f_start)
                 if left_end - s >= length:
@@ -224,113 +297,221 @@ class FreeSpaceIndex:
                     best_dist = dist
                     best_lcn = cand
 
-        while left >= 0 or right < n:
-            if left >= 0:
-                ls, le = self.intervals[left]
-                if best_dist < 10**18 and (le - length) <= (preferred_lcn - best_dist):
-                    left = -1
-                else:
-                    _check_interval(ls, le)
-                    if best_dist == 0:
-                        return best_lcn
-                    left -= 1
+        def _scan_block_outward(b: int) -> None:
+            blk = self._blocks[b]
+            starts = self._block_starts[b]
+            idx = bisect_left(starts, preferred_lcn)
+            li = idx - 1
+            ri = idx
+            nb = len(blk)
+            while li >= 0 or ri < nb:
+                if li >= 0:
+                    ls, le = blk[li]
+                    if best_dist < 10**18 and (le - length) <= (preferred_lcn - best_dist):
+                        li = -1
+                    else:
+                        _check_interval(ls, le)
+                        if best_dist == 0:
+                            return
+                        li -= 1
+                if ri < nb:
+                    rs, re = blk[ri]
+                    if best_dist < 10**18 and (rs - preferred_lcn) > best_dist:
+                        ri = nb
+                    else:
+                        _check_interval(rs, re)
+                        if best_dist == 0:
+                            return
+                        ri += 1
 
-            if right < n:
-                rs, re = self.intervals[right]
-                if best_dist < 10**18 and (rs - preferred_lcn) > best_dist:
-                    right = n
+        while left_b >= 0 or right_b < n_blocks:
+            if left_b >= 0:
+                if best_dist < 10**18 and (self._block_max_end[left_b] - length) <= (preferred_lcn - best_dist):
+                    left_b = -1
+                elif has_forb and f_start <= 0 and self._block_max_end[left_b] <= f_end:
+                    left_b = -1
                 else:
-                    _check_interval(rs, re)
-                    if best_dist == 0:
-                        return best_lcn
-                    right += 1
+                    if self._block_max_len[left_b] >= length and not (
+                        has_forb and self._block_mins[left_b] >= f_start and self._block_max_end[left_b] <= f_end
+                    ):
+                        _scan_block_outward(left_b)
+                        if best_dist == 0:
+                            return best_lcn
+                    left_b -= 1
+
+            if right_b < n_blocks:
+                if best_dist < 10**18 and (self._block_mins[right_b] - preferred_lcn) > best_dist:
+                    right_b = n_blocks
+                elif has_forb and f_end >= self.total_clusters and self._block_mins[right_b] >= f_start:
+                    right_b = n_blocks
+                else:
+                    if self._block_max_len[right_b] >= length and not (
+                        has_forb and self._block_mins[right_b] >= f_start and self._block_max_end[right_b] <= f_end
+                    ):
+                        _scan_block_outward(right_b)
+                        if best_dist == 0:
+                            return best_lcn
+                    right_b += 1
 
         return best_lcn
 
     def mark_allocated(self, start: int, length: int) -> None:
         """Remove [start, start + length) from free intervals."""
-        if length <= 0 or not self.intervals:
+        if length <= 0 or not self._blocks:
             return
         end = start + length
-        idx = max(0, bisect_left(self._starts, start) - 1)
-        while idx < len(self.intervals):
-            iv_s, iv_e = self.intervals[idx]
-            if iv_s >= end:
+        b = max(0, bisect_left(self._block_mins, start) - 1)
+        while b < len(self._blocks):
+            if self._block_mins[b] >= end:
                 break
-            if iv_e <= start:
-                idx += 1
+            if self._block_max_end[b] <= start:
+                b += 1
                 continue
-            # Overlaps [start, end)
-            if iv_s < start and iv_e > end:
-                # Split into two intervals
-                self.intervals[idx][1] = start
-                self.intervals.insert(idx + 1, [end, iv_e])
-                self._starts.insert(idx + 1, end)
-                break
-            elif iv_s < start:
-                self.intervals[idx][1] = start
-                idx += 1
-            elif iv_e > end:
-                self.intervals[idx][0] = end
-                self._starts[idx] = end
-                break
-            else:
-                self.intervals.pop(idx)
-                self._starts.pop(idx)
+            blk = self._blocks[b]
+            starts = self._block_starts[b]
+            idx = max(0, bisect_left(starts, start) - 1)
+            modified = False
+            while idx < len(blk):
+                iv_s, iv_e = blk[idx]
+                if iv_s >= end:
+                    break
+                if iv_e <= start:
+                    idx += 1
+                    continue
+                modified = True
+                if iv_s < start and iv_e > end:
+                    blk[idx][1] = start
+                    blk.insert(idx + 1, [end, iv_e])
+                    starts.insert(idx + 1, end)
+                    self._count += 1
+                    break
+                elif iv_s < start:
+                    blk[idx][1] = start
+                    idx += 1
+                elif iv_e > end:
+                    blk[idx][0] = end
+                    starts[idx] = end
+                    break
+                else:
+                    blk.pop(idx)
+                    starts.pop(idx)
+                    self._count -= 1
+            if modified:
+                self._sync_block(b)
+                if b >= len(self._blocks):
+                    break
+                if not blk:
+                    continue
+                self._maybe_split(b)
+            b += 1
 
     def mark_free(self, start: int, length: int) -> None:
         """Insert and coalesce [start, start + length) into free intervals."""
         if length <= 0:
             return
         end = start + length
-        idx = bisect_left(self._starts, start)
+        if not self._blocks:
+            self._blocks.append([[start, end]])
+            self._block_starts.append([start])
+            self._block_mins.append(start)
+            self._block_max_end.append(end)
+            self._block_max_len.append(length)
+            self._count = 1
+            return
 
-        # Merge with previous if overlapping/adjacent
-        if idx > 0 and self.intervals[idx - 1][1] >= start:
+        b = bisect_left(self._block_mins, start)
+        if b == len(self._blocks):
+            b -= 1
+        elif b > 0 and self._block_max_end[b - 1] >= start:
+            b -= 1
+
+        blk = self._blocks[b]
+        starts = self._block_starts[b]
+        idx = bisect_left(starts, start)
+
+        if idx > 0 and blk[idx - 1][1] >= start:
             idx -= 1
-            self.intervals[idx][1] = max(self.intervals[idx][1], end)
+            blk[idx][1] = max(blk[idx][1], end)
         else:
-            self.intervals.insert(idx, [start, end])
-            self._starts.insert(idx, start)
+            blk.insert(idx, [start, end])
+            starts.insert(idx, start)
+            self._count += 1
 
-        # Coalesce with subsequent intervals
-        while idx + 1 < len(self.intervals) and self.intervals[idx][1] >= self.intervals[idx + 1][0]:
-            self.intervals[idx][1] = max(self.intervals[idx][1], self.intervals[idx + 1][1])
-            self.intervals.pop(idx + 1)
-            self._starts.pop(idx + 1)
+        while idx + 1 < len(blk) and blk[idx][1] >= blk[idx + 1][0]:
+            blk[idx][1] = max(blk[idx][1], blk[idx + 1][1])
+            blk.pop(idx + 1)
+            starts.pop(idx + 1)
+            self._count -= 1
+
+        while b + 1 < len(self._blocks) and blk[-1][1] >= self._block_mins[b + 1]:
+            nblk = self._blocks[b + 1]
+            nstarts = self._block_starts[b + 1]
+            if blk[-1][1] >= nblk[0][0]:
+                blk[-1][1] = max(blk[-1][1], nblk[0][1])
+                nblk.pop(0)
+                nstarts.pop(0)
+                self._count -= 1
+                self._sync_block(b + 1)
+            else:
+                break
+
+        self._sync_block(b)
+        self._maybe_split(b)
 
     def is_range_free(self, start: int, end: int) -> bool:
         """Return True iff [start, end) is completely contained in a single free interval."""
         if end <= start:
             return True
-        if not self.intervals:
+        if not self._blocks:
             return False
-        idx = bisect_left(self._starts, start)
-        if idx > 0 and self.intervals[idx - 1][1] >= end:
-            return True
-        if idx < len(self.intervals) and self.intervals[idx][0] <= start and self.intervals[idx][1] >= end:
-            return True
+        b = bisect_left(self._block_mins, start)
+        if b > 0 and self._block_max_end[b - 1] >= end:
+            blk = self._blocks[b - 1]
+            starts = self._block_starts[b - 1]
+            idx = bisect_left(starts, start)
+            if idx > 0 and blk[idx - 1][1] >= end:
+                return True
+            if idx < len(blk) and blk[idx][0] <= start and blk[idx][1] >= end:
+                return True
+        if b < len(self._blocks) and self._block_mins[b] <= start and self._block_max_end[b] >= end:
+            blk = self._blocks[b]
+            starts = self._block_starts[b]
+            idx = bisect_left(starts, start)
+            if idx > 0 and blk[idx - 1][1] >= end:
+                return True
+            if idx < len(blk) and blk[idx][0] <= start and blk[idx][1] >= end:
+                return True
         return False
 
     def first_occupied_in(self, start: int, end: int) -> tuple[int, int] | None:
         """Return the first occupied [occ_s, occ_e) sub-range inside [start, end), or None."""
         if end <= start:
             return None
-        if not self.intervals:
+        if not self._blocks:
             return (start, end)
-        idx = max(0, bisect_left(self._starts, start) - 1)
+        b = max(0, bisect_left(self._block_mins, start) - 1)
         pos = start
-        while idx < len(self.intervals):
-            iv_s, iv_e = self.intervals[idx]
-            if iv_e <= pos:
-                idx += 1
+        while b < len(self._blocks):
+            if self._block_max_end[b] <= pos:
+                b += 1
                 continue
-            if iv_s > pos:
-                return (pos, min(end, iv_s))
-            if iv_e >= end:
-                return None
-            pos = iv_e
-            idx += 1
+            if self._block_mins[b] > pos:
+                return (pos, min(end, self._block_mins[b]))
+            blk = self._blocks[b]
+            starts = self._block_starts[b]
+            idx = max(0, bisect_left(starts, pos) - 1)
+            while idx < len(blk):
+                iv_s, iv_e = blk[idx]
+                if iv_e <= pos:
+                    idx += 1
+                    continue
+                if iv_s > pos:
+                    return (pos, min(end, iv_s))
+                if iv_e >= end:
+                    return None
+                pos = iv_e
+                idx += 1
+            b += 1
         return (pos, end) if pos < end else None
 
     def occupied_intervals(self) -> list[tuple[int, int]]:
@@ -339,12 +520,13 @@ class FreeSpaceIndex:
             return []
         out: list[tuple[int, int]] = []
         cursor = 0
-        for s, e in self.intervals:
-            if s > cursor:
-                out.append((cursor, min(self.total_clusters, s)))
-            cursor = max(cursor, e)
-            if cursor >= self.total_clusters:
-                break
+        for blk in self._blocks:
+            for s, e in blk:
+                if s > cursor:
+                    out.append((cursor, min(self.total_clusters, s)))
+                cursor = max(cursor, e)
+                if cursor >= self.total_clusters:
+                    return out
         if cursor < self.total_clusters:
             out.append((cursor, self.total_clusters))
         return out
@@ -357,22 +539,29 @@ class FreeSpaceIndex:
         """Return (start, length) of largest contiguous free gap >= min_len outside forbidden_range."""
         best_s = -1
         best_len = 0
-        for s, e in self.intervals:
-            if (e - s) < min_len:
+        has_forb = forbidden_range is not None
+        f_start, f_end = forbidden_range if forbidden_range is not None else (-1, -1)
+
+        for b, blk in enumerate(self._blocks):
+            if self._block_max_len[b] < min_len or self._block_max_len[b] <= best_len:
                 continue
-            if forbidden_range is not None:
-                f_start, f_end = forbidden_range
-                left_end = min(e, f_start)
-                if left_end - s >= min_len and (left_end - s) > best_len:
-                    best_len = left_end - s
+            if has_forb and self._block_mins[b] >= f_start and self._block_max_end[b] <= f_end:
+                continue
+            for s, e in blk:
+                if (e - s) < min_len or (e - s) <= best_len:
+                    continue
+                if has_forb:
+                    left_end = min(e, f_start)
+                    if left_end - s >= min_len and (left_end - s) > best_len:
+                        best_len = left_end - s
+                        best_s = s
+                    right_start = max(s, f_end)
+                    if e - right_start >= min_len and (e - right_start) > best_len:
+                        best_len = e - right_start
+                        best_s = right_start
+                else:
+                    best_len = e - s
                     best_s = s
-                right_start = max(s, f_end)
-                if e - right_start >= min_len and (e - right_start) > best_len:
-                    best_len = e - right_start
-                    best_s = right_start
-            elif (e - s) > best_len:
-                best_len = e - s
-                best_s = s
         return (best_s, best_len)
 
 
@@ -833,6 +1022,7 @@ class DefragExecutor:
         cancel_event: threading.Event | None = None,
         clusters_per_row: int = 0,
         log_enabled: bool = True,
+        progress_min_interval: float = 0.0,
     ) -> tuple[int, list[ProblematicFile]]:
         vinfo = self.backend.volume_info
         if vinfo is None:
@@ -862,6 +1052,7 @@ class DefragExecutor:
         free_idx = FreeSpaceIndex.from_bitmap_bytes(self.backend.get_bitmap_bytes(), vinfo.total_clusters)
         _reserve_mft_zone(free_idx, vinfo)
         t_start = time.perf_counter()
+        last_prog_ts = 0.0
         disconnected = False
 
         for idx, f in enumerate(frag_files):
@@ -987,12 +1178,16 @@ class DefragExecutor:
                 if win32_api.is_drive_disconnect_error(prob.win32_error):
                     disconnected = True
 
-            elapsed = max(0.05, time.perf_counter() - t_start)
-            speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
-            remaining_bytes = max(0, total_bytes - bytes_moved)
-            eta_s = (remaining_bytes / (1024 * 1024)) / max(1.0, speed_mb_s) if speed_mb_s > 0.1 else 0.0
-
-            if progress_cb:
+            if progress_cb and (
+                progress_min_interval <= 0.0
+                or idx == total_files - 1
+                or (time.perf_counter() - last_prog_ts) >= progress_min_interval
+            ):
+                last_prog_ts = time.perf_counter()
+                elapsed = max(0.05, last_prog_ts - t_start)
+                speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
+                remaining_bytes = max(0, total_bytes - bytes_moved)
+                eta_s = (remaining_bytes / (1024 * 1024)) / max(1.0, speed_mb_s) if speed_mb_s > 0.1 else 0.0
                 progress_cb(
                     DefragProgress(
                         total_files=total_files,
@@ -1190,6 +1385,7 @@ class ZoneOptimizerExecutor:
         cancel_event: threading.Event | None = None,
         clusters_per_row: int = 0,
         log_enabled: bool = True,
+        progress_min_interval: float = 0.0,
     ) -> tuple[int, list[ProblematicFile]]:
         vinfo = self.backend.volume_info
         if vinfo is None:
@@ -1231,6 +1427,7 @@ class ZoneOptimizerExecutor:
         extent_idx = ExtentIndex(self.backend.files)
 
         t_start = time.perf_counter()
+        last_prog_ts = 0.0
         cursor = 0
         prev_group: FileGroup | None = None
         disconnected = False
@@ -1379,8 +1576,8 @@ class ZoneOptimizerExecutor:
                         if prob_occ is not None:
                             errors.append(prob_occ)
                         # Treat immovable occupant as locked obstacle and advance cursor past it
-                        occ_ranges = [(e.lcn, e.lcn + e.length) for e in occ.extents if e.lcn >= 0]
-                        locked_intervals = _merge_intervals(locked_intervals + occ_ranges)
+                        for occ_s, occ_e in ((e.lcn, e.lcn + e.length) for e in occ.extents if e.lcn >= 0):
+                            _insert_merged_interval(locked_intervals, occ_s, occ_e)
                         blocked_retry = True
                         break
 
@@ -1390,7 +1587,7 @@ class ZoneOptimizerExecutor:
                 if not free_idx.is_range_free(win_start, win_end):
                     occ_iv = free_idx.first_occupied_in(win_start, win_end)
                     if occ_iv is not None:
-                        locked_intervals = _merge_intervals(locked_intervals + [occ_iv])
+                        _insert_merged_interval(locked_intervals, occ_iv[0], occ_iv[1])
                         cursor = occ_iv[1]
                     else:
                         cursor = win_end
@@ -1412,11 +1609,16 @@ class ZoneOptimizerExecutor:
                     cursor += cl
                     placed_ok = True
 
-                    elapsed = max(0.05, time.perf_counter() - t_start)
-                    speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
-                    remaining_bytes = max(0, total_bytes - (idx + 1) * (total_bytes // max(1, total_files)))
-                    eta_s = (remaining_bytes / (1024 * 1024)) / max(1.0, speed_mb_s) if speed_mb_s > 0.1 else 0.0
-                    if progress_cb:
+                    if progress_cb and (
+                        progress_min_interval <= 0.0
+                        or idx == total_files - 1
+                        or (time.perf_counter() - last_prog_ts) >= progress_min_interval
+                    ):
+                        last_prog_ts = time.perf_counter()
+                        elapsed = max(0.05, last_prog_ts - t_start)
+                        speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
+                        remaining_bytes = max(0, total_bytes - (idx + 1) * (total_bytes // max(1, total_files)))
+                        eta_s = (remaining_bytes / (1024 * 1024)) / max(1.0, speed_mb_s) if speed_mb_s > 0.1 else 0.0
                         progress_cb(
                             DefragProgress(
                                 total_files=total_files,
@@ -1441,7 +1643,7 @@ class ZoneOptimizerExecutor:
                         disconnected = True
                         break
                     if prob is not None and _is_target_collision_error(prob.win32_error):
-                        locked_intervals = _merge_intervals(locked_intervals + [(win_start, win_end)])
+                        _insert_merged_interval(locked_intervals, win_start, win_end)
                         free_idx.mark_allocated(win_start, cl)
                         cursor = win_end
                         retries += 1
@@ -1579,7 +1781,7 @@ class SlidingWindowPlacer:
         slog.info(
             "SLIDING",
             f"Start label={label!r} files={len(movable)} total_gb={total_bytes / (1024**3):.2f} "
-            f"target_lcn={set_start:,} locked_iv={len(locked_intervals)} free_gaps={len(free_idx.intervals)}",
+            f"target_lcn={set_start:,} locked_iv={len(locked_intervals)} free_gaps={free_idx.interval_count}",
         )
 
         processed_slices = 0
@@ -1755,7 +1957,7 @@ class SlidingWindowPlacer:
                         if not free_idx.is_range_free(win_start, win_end):
                             occ_iv = free_idx.first_occupied_in(win_start, win_end)
                             if occ_iv is not None:
-                                locked_intervals = _merge_intervals(locked_intervals + [occ_iv])
+                                _insert_merged_interval(locked_intervals, occ_iv[0], occ_iv[1])
                                 cursor = max(cursor, occ_iv[1])
                             else:
                                 cursor = max(cursor, win_end)
@@ -1813,7 +2015,7 @@ class SlidingWindowPlacer:
                             break
                         if prob is not None and _is_target_collision_error(prob.win32_error):
                             last_prob = prob
-                            locked_intervals = _merge_intervals(locked_intervals + [(win_start, win_end)])
+                            _insert_merged_interval(locked_intervals, win_start, win_end)
                             free_idx.mark_allocated(win_start, chunk_len)
                             cursor = max(cursor, win_end)
                             continue
@@ -1873,6 +2075,7 @@ class SmartThreePhaseOptimizer:
         clusters_per_row: int = 0,
         slice_clusters_override: int | None = None,
         log_enabled: bool = True,
+        progress_min_interval: float = 0.0,
     ) -> tuple[int, list[ProblematicFile]]:
         vinfo = self.backend.volume_info
         if vinfo is None:
@@ -1971,7 +2174,7 @@ class SmartThreePhaseOptimizer:
 
         slog = get_session_logger()
         obs_clusters = sum(e - s for s, e in locked_intervals)
-        max_gap_cl = max((e - s for s, e in free_idx.intervals), default=0)
+        max_gap_cl = free_idx.max_gap_length
         if log_enabled:
             slog.info(
                 "3PHASE_PLAN",
@@ -1979,11 +2182,12 @@ class SmartThreePhaseOptimizer:
                 f"large_thresh={large_thresh_bytes // (1024*1024)}MB large_files={len(large_files):,} "
                 f"small_files={len(small_files):,} small_evac={len(small_to_evac):,} "
                 f"big_zone_end={big_zone_end:,} locked_iv={len(locked_intervals):,} (obs_cl={obs_clusters:,}) "
-                f"free_gaps={len(free_idx.intervals):,} max_gap_cl={max_gap_cl:,}",
+                f"free_gaps={free_idx.interval_count:,} max_gap_cl={max_gap_cl:,}",
             )
 
         t_start = time.perf_counter()
         last_log_ts = t_start
+        last_prog_ts = 0.0
         processed_steps = 0
         moved_count = 0
         bytes_moved = 0
@@ -2026,9 +2230,14 @@ class SmartThreePhaseOptimizer:
             moved_f: FileEntry | None = None,
             old_exts: list[Extent] | None = None,
         ) -> None:
+            nonlocal last_prog_ts
             if not progress_cb:
                 return
-            elapsed = max(0.05, time.perf_counter() - t_start)
+            now = time.perf_counter()
+            if progress_min_interval > 0.0 and (now - last_prog_ts) < progress_min_interval:
+                return
+            last_prog_ts = now
+            elapsed = max(0.05, now - t_start)
             speed_mb_s = (bytes_moved / (1024 * 1024)) / elapsed
             rem_bytes = max(0, total_work_bytes - bytes_moved)
             eta_s = (rem_bytes / (1024 * 1024)) / max(1.0, speed_mb_s) if speed_mb_s > 0.1 else 0.0
@@ -2099,7 +2308,7 @@ class SmartThreePhaseOptimizer:
         # --- PHASE 2: Pack large top-level folders/files contiguously at outer tracks via 64 MB slices ---
         phase2 = "Faz 2/3 · Büyük Üst Klasörler Dış Halkaya Yazılıyor"
         if log_enabled:
-            slog.info("3PHASE_P2", f"Start large_files={len(large_files):,} free_gaps={len(free_idx.intervals):,}")
+            slog.info("3PHASE_P2", f"Start large_files={len(large_files):,} free_gaps={free_idx.interval_count:,}")
         cursor = 0
         prev_top_folder: str | None = None
         suffix_large = [0] * (len(large_files) + 1)
@@ -2165,7 +2374,7 @@ class SmartThreePhaseOptimizer:
                                 if log_enabled:
                                     slog.info(
                                         "3PHASE_P2_NOSPACE",
-                                        f"Abort file={f.name} vcn={vcn} cursor={cursor:,} free_gaps={len(free_idx.intervals)}",
+                                        f"Abort file={f.name} vcn={vcn} cursor={cursor:,} free_gaps={free_idx.interval_count}",
                                     )
                                 file_aborted = True
                                 break
@@ -2267,7 +2476,7 @@ class SmartThreePhaseOptimizer:
                         if not free_idx.is_range_free(win_start, win_end):
                             occ_iv = free_idx.first_occupied_in(win_start, win_end)
                             if occ_iv is not None:
-                                locked_intervals = _merge_intervals(locked_intervals + [occ_iv])
+                                _insert_merged_interval(locked_intervals, occ_iv[0], occ_iv[1])
                                 cursor = max(cursor, occ_iv[1])
                             else:
                                 cursor = max(cursor, win_end)
@@ -2306,7 +2515,7 @@ class SmartThreePhaseOptimizer:
                             break
                         if prob is not None and _is_target_collision_error(prob.win32_error):
                             last_prob = prob
-                            locked_intervals = _merge_intervals(locked_intervals + [(win_start, win_end)])
+                            _insert_merged_interval(locked_intervals, win_start, win_end)
                             free_idx.mark_allocated(win_start, chunk_len)
                             cursor = max(cursor, win_end)
                             continue
@@ -2460,7 +2669,7 @@ class SmartThreePhaseOptimizer:
                 if not free_idx.is_range_free(win_start, win_end):
                     occ_iv = free_idx.first_occupied_in(win_start, win_end)
                     if occ_iv is not None:
-                        locked_intervals = _merge_intervals(locked_intervals + [occ_iv])
+                        _insert_merged_interval(locked_intervals, occ_iv[0], occ_iv[1])
                         cursor = occ_iv[1]
                     else:
                         cursor = win_end
@@ -2488,7 +2697,7 @@ class SmartThreePhaseOptimizer:
                         disconnected = True
                         break
                     if prob is not None and _is_target_collision_error(prob.win32_error):
-                        locked_intervals = _merge_intervals(locked_intervals + [(win_start, win_end)])
+                        _insert_merged_interval(locked_intervals, win_start, win_end)
                         free_idx.mark_allocated(win_start, cl)
                         cursor = win_end
                         retries += 1
@@ -2579,9 +2788,18 @@ def run_optimization_preview(
         else:
             frac = min(1.0, p.processed_files / max(1, p.total_files))
         pct = 10 + int(frac * 78)
-        phase = p.phase_label or "Önizleme hesaplanıyor"
+        raw_phase = p.phase_label or ""
+        if raw_phase.startswith("Faz 1/3"):
+            sim_phase = "[ÖNİZLEME · Diske yazılmıyor] Faz 1/3 · Küçük dosyalar simüle ediliyor"
+        elif raw_phase.startswith("Faz 2/3"):
+            sim_phase = "[ÖNİZLEME · Diske yazılmıyor] Faz 2/3 · Büyük üst klasörler simüle ediliyor"
+        elif raw_phase.startswith("Faz 3/3"):
+            sim_phase = "[ÖNİZLEME · Diske yazılmıyor] Faz 3/3 · Küçük üst klasörler simüle ediliyor"
+        else:
+            sim_phase = "[ÖNİZLEME · Diske yazılmıyor] Yerleşim simüle ediliyor"
         fname = os.path.basename(p.current_file) if p.current_file else ""
-        progress_cb(pct, f"{phase}: {fname}" if fname else phase)
+        counts = f"({p.processed_files:,}/{p.total_files:,})"
+        progress_cb(pct, f"{sim_phase} {counts}: {fname}" if fname else f"{sim_phase} {counts}")
 
     if mode == DefragMode.SMART_3PHASE:
         moved, errs = SmartThreePhaseOptimizer(dry).run(
@@ -2590,6 +2808,7 @@ def run_optimization_preview(
             clusters_per_row=clusters_per_row,
             slice_clusters_override=slice_clusters_override,
             log_enabled=False,
+            progress_min_interval=0.15,
         )
     elif mode == DefragMode.ZONE_PACK_GROUPS:
         moved, errs = ZoneOptimizerExecutor(dry).run(
@@ -2597,6 +2816,7 @@ def run_optimization_preview(
             cancel_event=cancel_event,
             clusters_per_row=clusters_per_row,
             log_enabled=False,
+            progress_min_interval=0.15,
         )
     else:
         moved, errs = DefragExecutor(dry).run(
@@ -2604,6 +2824,7 @@ def run_optimization_preview(
             cancel_event=cancel_event,
             clusters_per_row=clusters_per_row,
             log_enabled=False,
+            progress_min_interval=0.15,
         )
 
     cancelled = bool(cancel_event and cancel_event.is_set())

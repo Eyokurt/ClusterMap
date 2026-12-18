@@ -887,7 +887,10 @@ class MainWindow(QMainWindow):
         self._progress_bar.setVisible(True)
         self._progress_bar.setRange(0, 100)
         self._progress_bar.setValue(0)
-        self._status_lbl.setText(f"Önizleme hesaplanıyor ({self._defrag_mode_combo.currentText()})...")
+        self._status_lbl.setText(
+            f"[ÖNİZLEME · Diske yazılmıyor] Hesaplanıyor ({self._defrag_mode_combo.currentText()})..."
+        )
+        self._telemetry_lbl.setText("Salt okunur RAM simülasyonu")
         self._log(f"Önizleme hesaplaması başlatıldı: {self._defrag_mode_combo.currentText()}")
 
         self._preview_worker = PreviewWorker(

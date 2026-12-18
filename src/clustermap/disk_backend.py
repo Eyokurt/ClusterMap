@@ -487,6 +487,15 @@ class SimulatedHddBackend(DiskBackend):
         cluster_count: int,
         target_lcn: int,
     ) -> tuple[bool, ProblematicFile | None]:
+        if (
+            start_vcn == 0
+            and len(file_entry.extents) == 1
+            and file_entry.extents[0].vcn == 0
+            and file_entry.extents[0].lcn >= 0
+            and cluster_count == file_entry.extents[0].length
+        ):
+            return self.move_file_to_lcn(file_entry, target_lcn)
+
         with self._lock:
             if file_entry.is_locked or file_entry.is_system:
                 err_code = 5 if file_entry.is_system else 32
@@ -1200,6 +1209,15 @@ class DryRunBackend(DiskBackend):
         cluster_count: int,
         target_lcn: int,
     ) -> tuple[bool, ProblematicFile | None]:
+        if (
+            start_vcn == 0
+            and len(file_entry.extents) == 1
+            and file_entry.extents[0].vcn == 0
+            and file_entry.extents[0].lcn >= 0
+            and cluster_count == file_entry.extents[0].length
+        ):
+            return self.move_file_to_lcn(file_entry, target_lcn)
+
         with self._lock:
             if file_entry.is_locked or file_entry.is_system:
                 err_code = 5 if file_entry.is_system else 32

@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication
 from clustermap.defrag_engine import (
     DefragExecutor,
     ExtentIndex,
+    FreeSpaceIndex,
     SmartThreePhaseOptimizer,
     ZoneOptimizerExecutor,
     run_optimization_preview,
@@ -257,3 +258,94 @@ def test_ui_preview_mode_toggle_render_and_invalidate(tmp_path: Path) -> None:
 
     win.close()
     app.processEvents()
+
+
+def test_chunked_free_space_index_exactness_and_200k_scale() -> None:
+    # 1) Randomized exactness check against brute-force interval list (including cross-block merges)
+    import random
+
+    rng = random.Random(77)
+    total = 20_000
+    raw_ivs = [[i * 10, i * 10 + 4] for i in range(1500)]
+    f_idx = FreeSpaceIndex([list(iv) for iv in raw_ivs], total_clusters=total)
+    occ = [True] * total
+    for s, e in raw_ivs:
+        for c in range(s, e):
+            occ[c] = False
+
+    def brute_nearest(length: int, pref: int, forb: tuple[int, int] | None) -> int:
+        best = -1
+        best_d = 10**18
+        run = 0
+        for c in range(total):
+            is_free = (not occ[c]) and (forb is None or not (forb[0] <= c < forb[1]))
+            if is_free:
+                run += 1
+                if run >= length:
+                    cand = c - length + 1
+                    d = abs(cand - pref)
+                    if d < best_d or (d == best_d and (best < 0 or cand < best)):
+                        best_d = d
+                        best = cand
+            else:
+                run = 0
+        return best
+
+    for step in range(80):
+        s = rng.randint(0, total - 25)
+        ln = rng.randint(1, 20)
+        if step % 2 == 0:
+            f_idx.mark_free(s, ln)
+            for c in range(s, s + ln):
+                occ[c] = False
+        else:
+            f_idx.mark_allocated(s, ln)
+            for c in range(s, s + ln):
+                occ[c] = True
+
+        req_len = rng.randint(1, 12)
+        pref = rng.randint(0, total - 1)
+        forb = (0, rng.randint(1000, 12000)) if step % 3 == 0 else None
+        assert f_idx.find_nearest_gap(req_len, pref, forbidden_range=forb) == brute_nearest(
+            req_len, pref, forb
+        )
+
+    # 2) 200,000 free gaps x 2,000 forbidden_range=(0, big_end) lookups + mutations < 1.0s
+    big_total = 4_000_000
+    big_ivs = [[i * 16, i * 16 + 8] for i in range(200_000)]
+    big_idx = FreeSpaceIndex(big_ivs, total_clusters=big_total)
+    t0 = time.perf_counter()
+    for i in range(2_000):
+        g = big_idx.find_nearest_gap(4, big_total - 4, forbidden_range=(0, 1_600_000))
+        assert g >= 1_600_000
+        big_idx.mark_allocated(g, 4)
+        if i % 5 == 0:
+            big_idx.mark_free(g, 4)
+    assert (time.perf_counter() - t0) < 1.0
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [DefragMode.SMART_3PHASE, DefragMode.ZONE_PACK_GROUPS, DefragMode.FRAGMENTED_ONLY],
+)
+def test_preview_progress_messages_never_claim_disk_write(mode: DefragMode) -> None:
+    backend = SimulatedHddBackend(seed=55)
+    vinfo = backend.scan()
+    messages: list[str] = []
+
+    res, grid = run_optimization_preview(
+        source_vinfo=vinfo,
+        source_files=backend.files,
+        source_bitmap_bytes=backend.get_bitmap_bytes(),
+        mode=mode,
+        cols=128,
+        clusters_per_row=128 * 16,
+        progress_cb=lambda _pct, msg: messages.append(msg),
+        slice_clusters_override=256,
+    )
+    assert not res.cancelled and grid is not None
+    assert len(messages) >= 2
+    for m in messages:
+        assert "Yazılıyor" not in m
+        assert "Taşınıyor" not in m
+        assert any(tok in m for tok in ("ÖNİZLEME", "hazırlanıyor", "oluşturuluyor"))
