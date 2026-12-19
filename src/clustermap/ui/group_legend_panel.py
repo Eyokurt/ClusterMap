@@ -20,9 +20,9 @@ from PySide6.QtWidgets import (
 
 from clustermap.models import (
     DISPLAY_GROUPS,
+    GROUP_META,
     FileEntry,
     FileGroup,
-    GROUP_META,
     build_top_folder_stats,
 )
 from clustermap.ui.icons import make_icon
@@ -46,12 +46,12 @@ class _DraggableGroupList(QListWidget):
         self.setDragEnabled(True)
         self._drag_start_pos = QPoint()
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802
+    def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_start_pos = event.pos()
         super().mousePressEvent(event)
 
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+    def mouseMoveEvent(self, event) -> None:
         if not (event.buttons() & Qt.MouseButton.LeftButton):
             return
         if (event.pos() - self._drag_start_pos).manhattanLength() < 8:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import numpy as np
 
 from clustermap import win32_api
-from conftest import windows_only
 from clustermap.defrag_engine import (
     DefragExecutor,
     ZoneOptimizerExecutor,
@@ -15,6 +14,7 @@ from clustermap.defrag_engine import (
 from clustermap.disk_backend import SimulatedHddBackend
 from clustermap.map_projection import DiskMapGrid
 from clustermap.models import OPTIMAL_ZONE_ORDER, FileGroup, is_recycle_bin_path
+from conftest import windows_only
 
 
 def test_is_recycle_bin_path() -> None:

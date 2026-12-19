@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import os
-from pathlib import Path
 import threading
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 
 from clustermap.models import (
     FileEntry,
@@ -18,6 +19,19 @@ from clustermap.models import (
 )
 
 _MAX_LOG_BYTES = 5 * 1024 * 1024
+_NO_LCN = 10**18
+
+
+@dataclass(slots=True)
+class _FolderSpan:
+    """Per top-level folder size and LCN span, for the layout summary."""
+
+    disp: str
+    total_bytes: int = 0
+    files: int = 0
+    frags: int = 0
+    min_lcn: int = _NO_LCN
+    max_lcn: int = -1
 
 
 def _default_log_path() -> Path:
@@ -105,47 +119,37 @@ class SessionLogger:
 
     def log_layout_summary(self, tag: str, files: list[FileEntry], total_clusters: int) -> None:
         """Log min/max LCN, zone span, and fragment totals for the top 12 top-level folders."""
-        agg: dict[str, dict[str, object]] = {}
+        agg: dict[str, _FolderSpan] = {}
         for f in files:
             if f.is_locked or f.is_system or is_recycle_bin_path(f.path) or not f.extents:
                 continue
             key = get_top_level_folder(f.path)
-            disp = get_top_level_display_name(f.path) if key else "(Kök Dosyalar)"
             b = agg.get(key)
             if b is None:
-                b = {
-                    "disp": disp,
-                    "bytes": 0,
-                    "files": 0,
-                    "frags": 0,
-                    "min_lcn": 10**18,
-                    "max_lcn": -1,
-                }
+                disp = get_top_level_display_name(f.path) if key else "(Kök Dosyalar)"
+                b = _FolderSpan(disp=disp)
                 agg[key] = b
-            b["bytes"] = int(b["bytes"]) + f.size_bytes
-            b["files"] = int(b["files"]) + 1
-            b["frags"] = int(b["frags"]) + f.fragment_count
+            b.total_bytes += f.size_bytes
+            b.files += 1
+            b.frags += f.fragment_count
             for ext in f.extents:
                 if ext.lcn >= 0 and ext.length > 0:
-                    if ext.lcn < int(b["min_lcn"]):
-                        b["min_lcn"] = ext.lcn
-                    if ext.lcn + ext.length > int(b["max_lcn"]):
-                        b["max_lcn"] = ext.lcn + ext.length
+                    b.min_lcn = min(b.min_lcn, ext.lcn)
+                    b.max_lcn = max(b.max_lcn, ext.lcn + ext.length)
 
-        top = sorted(agg.values(), key=lambda item: -int(item["bytes"]))[:12]
+        top = sorted(agg.values(), key=lambda item: -item.total_bytes)[:12]
         denom = max(1, total_clusters)
         with self._lock:
             for idx, b in enumerate(top, start=1):
-                mn = int(b["min_lcn"])
-                mx = int(b["max_lcn"])
-                if mx <= 0 or mn >= 10**18:
+                mn, mx = b.min_lcn, b.max_lcn
+                if mx <= 0 or mn >= _NO_LCN:
                     continue
                 p_start = (mn / denom) * 100.0
                 p_end = (mx / denom) * 100.0
-                gb = int(b["bytes"]) / (1024**3)
+                gb = b.total_bytes / (1024**3)
                 self._write_line(
                     tag,
-                    f"#{idx:02d} {b['disp']}: {gb:.2f}GB files={b['files']:,} exts={b['frags']:,} "
+                    f"#{idx:02d} {b.disp}: {gb:.2f}GB files={b.files:,} exts={b.frags:,} "
                     f"LCN=[{mn:,}..{mx:,}) zone=[{p_start:.1f}%..{p_end:.1f}%]",
                 )
 

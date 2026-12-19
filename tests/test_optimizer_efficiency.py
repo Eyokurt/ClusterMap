@@ -20,7 +20,6 @@ from clustermap.disk_backend import DryRunBackend, SimulatedHddBackend, WindowsN
 from clustermap.map_projection import DiskMapGrid
 from clustermap.models import Extent, FileEntry, FileGroup, VolumeInfo
 
-
 # ---------------------------------------------------------------- helpers
 
 

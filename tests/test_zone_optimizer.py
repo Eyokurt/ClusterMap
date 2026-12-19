@@ -31,7 +31,7 @@ def test_zone_optimizer_packs_groups_and_conserves_clusters() -> None:
     )
 
     events = []
-    moved, errs = ZoneOptimizerExecutor(backend).run(progress_cb=lambda p: events.append(p))
+    moved, _errs = ZoneOptimizerExecutor(backend).run(progress_cb=lambda p: events.append(p))
     assert moved > 0
     assert len(events) > 0
 

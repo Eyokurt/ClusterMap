@@ -7,7 +7,7 @@ import math
 import time
 
 import numpy as np
-from PySide6.QtCore import QMimeData, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -23,9 +23,9 @@ from PySide6.QtWidgets import QToolTip, QWidget
 
 from clustermap.map_projection import DiskMapGrid
 from clustermap.models import (
+    GROUP_META,
     FileEntry,
     FileGroup,
-    GROUP_META,
     PlacementSpeedEstimate,
     VolumeInfo,
     get_top_level_display_name,
@@ -335,7 +335,7 @@ class DiskMapWidget(QWidget):
         ch = ir.height() / self._grid.rows
         return QRectF(ir.left() + col * cw, ir.top() + row * ch, cw, ch)
 
-    def paintEvent(self, event) -> None:  # noqa: N802
+    def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(BG_BASE))
 
@@ -578,17 +578,17 @@ class DiskMapWidget(QWidget):
     ) -> None:
         """Draw crisp L-shaped tactical reticle corner brackets around `rect`."""
         painter.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap))
-        l, t, r, b = rect.left(), rect.top(), rect.right(), rect.bottom()
+        left, t, r, b = rect.left(), rect.top(), rect.right(), rect.bottom()
         a = min(arm, rect.width() * 0.45, rect.height() * 0.45)
         # Top-left
-        painter.drawLine(QPointF(l, t + a), QPointF(l, t))
-        painter.drawLine(QPointF(l, t), QPointF(l + a, t))
+        painter.drawLine(QPointF(left, t + a), QPointF(left, t))
+        painter.drawLine(QPointF(left, t), QPointF(left + a, t))
         # Top-right
         painter.drawLine(QPointF(r - a, t), QPointF(r, t))
         painter.drawLine(QPointF(r, t), QPointF(r, t + a))
         # Bottom-left
-        painter.drawLine(QPointF(l, b - a), QPointF(l, b))
-        painter.drawLine(QPointF(l, b), QPointF(l + a, b))
+        painter.drawLine(QPointF(left, b - a), QPointF(left, b))
+        painter.drawLine(QPointF(left, b), QPointF(left + a, b))
         # Bottom-right
         painter.drawLine(QPointF(r - a, b), QPointF(r, b))
         painter.drawLine(QPointF(r, b), QPointF(r, b - a))
@@ -680,7 +680,7 @@ class DiskMapWidget(QWidget):
             painter.drawEllipse(head_pt, 2.4, 2.4)
 
         # 5) Directional chevron arrowhead at destination tip
-        tip_pt, tip_tan = self._quad_bezier_eval(p0, p1, p2, 0.96)
+        _tip_pt, tip_tan = self._quad_bezier_eval(p0, p1, p2, 0.96)
         t_len = math.hypot(tip_tan.x(), tip_tan.y())
         if t_len > 1e-3:
             ux, uy = tip_tan.x() / t_len, tip_tan.y() / t_len
@@ -783,14 +783,14 @@ class DiskMapWidget(QWidget):
 
     # --- Mouse & Wheel interaction ---
 
-    def wheelEvent(self, event) -> None:  # noqa: N802
+    def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y()
         if delta > 0:
             self.set_zoom(self._zoom * 1.25)
         elif delta < 0:
             self.set_zoom(self._zoom / 1.25)
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802
+    def mousePressEvent(self, event) -> None:
         if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
             self._panning = True
             self._pan_last = event.pos()
@@ -810,7 +810,7 @@ class DiskMapWidget(QWidget):
                     self._drag_candidate_file = movable[0]
                 self.cell_clicked.emit(row, col, lcn_start)
 
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+    def mouseMoveEvent(self, event) -> None:
         if self._panning:
             delta = event.pos() - self._pan_last
             self._pan_last = event.pos()
@@ -868,13 +868,13 @@ class DiskMapWidget(QWidget):
                     )
                 QToolTip.showText(event.globalPosition().toPoint(), tip, self)
 
-    def leaveEvent(self, event) -> None:  # noqa: N802
+    def leaveEvent(self, event) -> None:
         if self._hover_cell is not None:
             self._hover_cell = None
             self.update()
         super().leaveEvent(event)
 
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+    def mouseReleaseEvent(self, event) -> None:
         if self._panning:
             self._panning = False
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -885,7 +885,7 @@ class DiskMapWidget(QWidget):
         if not mime.hasFormat(MIME_SELECTION):
             return None
         try:
-            payload = json.loads(bytes(mime.data(MIME_SELECTION)).decode("utf-8"))
+            payload = json.loads(bytes(mime.data(MIME_SELECTION).data()).decode("utf-8"))
         except Exception:
             return None
         file_ids = payload.get("file_ids", [])
@@ -894,7 +894,7 @@ class DiskMapWidget(QWidget):
             return None
         return (payload, files)
 
-    def dragEnterEvent(self, event) -> None:  # noqa: N802
+    def dragEnterEvent(self, event) -> None:
         if (
             self._preview_mode
             or not self._drop_enabled
@@ -918,7 +918,7 @@ class DiskMapWidget(QWidget):
         self._ghost_cell = None
         event.acceptProposedAction()
 
-    def dragMoveEvent(self, event) -> None:  # noqa: N802
+    def dragMoveEvent(self, event) -> None:
         if self._grid is None or self._volume_info is None or self._ghost_payload is None:
             event.ignore()
             return
@@ -953,11 +953,11 @@ class DiskMapWidget(QWidget):
         self.update()
         event.acceptProposedAction()
 
-    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+    def dragLeaveEvent(self, event) -> None:
         self._clear_ghost()
         self.drag_preview_changed.emit(None)
 
-    def dropEvent(self, event) -> None:  # noqa: N802
+    def dropEvent(self, event) -> None:
         if self._grid is None or self._ghost_payload is None or not self._drop_enabled:
             self._clear_ghost()
             event.ignore()

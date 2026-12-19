@@ -6,8 +6,8 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
-from clustermap.ui.main_window import MainWindow
 from clustermap.ui.icons import make_icon
+from clustermap.ui.main_window import MainWindow
 from clustermap.ui.theme import ACCENT, apply_theme, install_turkish_qt_translations
 
 

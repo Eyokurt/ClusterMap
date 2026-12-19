@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import threading
+from pathlib import Path
 
 import numpy as np
 
@@ -191,6 +191,7 @@ def test_build_top_folder_stats_and_folder_color_mode() -> None:
     assert [s.total_bytes for s in normal] == sorted((s.total_bytes for s in normal), reverse=True)
     assert any(s.key == "__recycle__" and s.display_name == "$RECYCLE.BIN" for s in stats)
 
+    assert backend.volume_info is not None
     grid = DiskMapGrid(total_clusters=backend.volume_info.total_clusters, cols=128)
     grid.project_files(backend.files)
     rgba_folders = grid.render_rgba(color_mode="folders")
