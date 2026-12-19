@@ -160,6 +160,16 @@ QPushButton:checked {{
     border: 1px solid {ACCENT};
     font-weight: 600;
 }}
+QPushButton#ReadOnlyButton:!checked {{
+    background-color: {WARNING_SOFT};
+    color: {WARNING};
+    border-color: {WARNING};
+}}
+QPushButton:checked {{
+    background-color: {ACCENT_SOFT};
+    border: 1px solid {ACCENT};
+    font-weight: 600;
+}}
 QPushButton:disabled {{
     color: {TEXT_MUTED};
     background-color: {BG_PANEL};

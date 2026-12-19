@@ -14,6 +14,7 @@ Instead of treating defragmentation as an opaque black box, ClusterMap projects 
 - **Transparent Defragmentation**: Defragments selected files or all fragmented files with live source/target LCN telemetry, MB/s, ETA, pause/resume/stop controls, and explicit Win32 error reporting for locked/unmovable files.
 - **Live Bitmap Watcher**: Polls the NTFS volume bitmap to highlight external cluster allocations and frees in real time (for example, while Windows Defrag runs).
 - **Safe Simulation Mode**: Includes a deterministic `SIM:` HDD backend for testing and exploration without Administrator privileges or modifying real disks.
+- **Read-Only by Default**: On real drives the app starts in read-only mode: scanning and viewing work, while optimize, drag-and-drop placement, packing and emptying the Recycle Bin are blocked until you switch read-only off. Every move on a real drive then asks for confirmation first.
 
 ## Keyboard Shortcuts
 
@@ -33,9 +34,30 @@ ClusterMap **never performs raw disk sector writes**. All volume queries and fil
 - `FSCTL_GET_RETRIEVAL_POINTERS`
 - `FSCTL_MOVE_FILE`
 
+## Drive Support
+
+| Drive | Behaviour |
+| --- | --- |
+| NTFS HDD | Full support: scan, view, optimize and place files. |
+| NTFS SSD | Scan and view work. Before any move, ClusterMap warns that file placement does not make an SSD faster and only adds write wear. |
+| NTFS, type unknown | Shown as "Tür bilinmiyor" when the device does not report SSD/HDD (common behind USB bridges and RAID drivers), with the same warning before moves. |
+| FAT32 / exFAT / ReFS | Listed but disabled: ClusterMap only supports NTFS. |
+
+### Linux and macOS
+
+The real-disk features rely on Windows NTFS FSCTLs and are Windows-only. On Linux (and other non-Windows systems) the app runs in simulation-only mode: the `SIM:` drive works, real drives are not listed, and no device is opened.
+
+```bash
+uv sync --extra dev
+uv run python -m clustermap
+uv run pytest
+```
+
+Tests that need the Windows API are marked `windows_only`, and tests of the Linux fallback are marked `linux_only` (see `tests/conftest.py`); each set is skipped on the other platform.
+
 ## Requirements
 
-- Windows 10 / 11 (x64)
+- Windows 10 / 11 (x64) for real NTFS drives; Linux for simulation mode only
 - Python 3.12 or 3.13
 - [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`
 

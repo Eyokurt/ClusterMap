@@ -5,12 +5,15 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import struct
+import sys
 import time
 
 from clustermap.models import DriveSummary, Extent
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+IS_WINDOWS = sys.platform == "win32"
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True) if IS_WINDOWS else None
+shell32 = ctypes.WinDLL("shell32", use_last_error=True) if IS_WINDOWS else None
 
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 GENERIC_READ = 0x80000000
@@ -107,73 +110,78 @@ class DEVICE_SEEK_PENALTY_DESCRIPTOR(ctypes.Structure):
 
 
 # Configure kernel32 / shell32 function signatures for 64-bit safety
-kernel32.CreateFileW.argtypes = [
-    wintypes.LPCWSTR,
-    wintypes.DWORD,
-    wintypes.DWORD,
-    ctypes.c_void_p,
-    wintypes.DWORD,
-    wintypes.DWORD,
-    wintypes.HANDLE,
-]
-kernel32.CreateFileW.restype = wintypes.HANDLE
+def _configure_signatures() -> None:
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
 
-kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
 
-kernel32.DeviceIoControl.argtypes = [
-    wintypes.HANDLE,
-    wintypes.DWORD,
-    ctypes.c_void_p,
-    wintypes.DWORD,
-    ctypes.c_void_p,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-    ctypes.c_void_p,
-]
-kernel32.DeviceIoControl.restype = wintypes.BOOL
+    kernel32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.DeviceIoControl.restype = wintypes.BOOL
 
-kernel32.ReadFile.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-    ctypes.c_void_p,
-]
-kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
 
-kernel32.SetFilePointerEx.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_int64,
-    ctypes.POINTER(ctypes.c_int64),
-    wintypes.DWORD,
-]
-kernel32.SetFilePointerEx.restype = wintypes.BOOL
+    kernel32.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        wintypes.DWORD,
+    ]
+    kernel32.SetFilePointerEx.restype = wintypes.BOOL
 
-kernel32.VirtualAlloc.argtypes = [
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    wintypes.DWORD,
-    wintypes.DWORD,
-]
-kernel32.VirtualAlloc.restype = ctypes.c_void_p
+    kernel32.VirtualAlloc.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    kernel32.VirtualAlloc.restype = ctypes.c_void_p
 
-kernel32.VirtualFree.argtypes = [
-    ctypes.c_void_p,
-    ctypes.c_size_t,
-    wintypes.DWORD,
-]
-kernel32.VirtualFree.restype = wintypes.BOOL
+    kernel32.VirtualFree.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        wintypes.DWORD,
+    ]
+    kernel32.VirtualFree.restype = wintypes.BOOL
 
-shell32.IsUserAnAdmin.argtypes = []
-shell32.IsUserAnAdmin.restype = wintypes.BOOL
+    shell32.IsUserAnAdmin.argtypes = []
+    shell32.IsUserAnAdmin.restype = wintypes.BOOL
 
-shell32.SHEmptyRecycleBinW.argtypes = [
-    wintypes.HWND,
-    wintypes.LPCWSTR,
-    wintypes.DWORD,
-]
-shell32.SHEmptyRecycleBinW.restype = ctypes.c_long
+    shell32.SHEmptyRecycleBinW.argtypes = [
+        wintypes.HWND,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+    ]
+    shell32.SHEmptyRecycleBinW.restype = ctypes.c_long
+
+
+if IS_WINDOWS:
+    _configure_signatures()
 
 shell32.ShellExecuteW.argtypes = [
     wintypes.HWND,
@@ -240,6 +248,15 @@ def is_drive_disconnect_error(code: int) -> bool:
     return code in (21, 55, 1117, 1167)
 
 
+def _require_windows(what: str) -> None:
+    """Raise a clear OSError when a real-disk operation is attempted off Windows."""
+    if not IS_WINDOWS:
+        raise OSError(
+            f"{what} yalnızca Windows'ta kullanılabilir; bu sistemde sadece "
+            "'SIM: Simülasyon HDD' çalışır."
+        )
+
+
 def is_admin() -> bool:
     """Return True if current process has elevated Administrator privileges."""
     try:
@@ -263,6 +280,8 @@ def empty_recycle_bin(drive_letter: str) -> tuple[bool, int]:
 
     Returns (success, hresult). Treats already-empty (-2147418113 / 0x8000FFFF) as success.
     """
+    if not IS_WINDOWS:
+        return (False, -1)
     letter = drive_letter.rstrip(":\\")
     root_path = f"{letter}:\\"
     flags = 0x00000007  # SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND
@@ -272,8 +291,12 @@ def empty_recycle_bin(drive_letter: str) -> tuple[bool, int]:
     return (False, hr)
 
 
-def _detect_is_ssd(drive_letter: str) -> bool:
-    """Query StorageDeviceSeekPenaltyProperty to detect SSD vs spinning HDD."""
+def _detect_is_ssd(drive_letter: str) -> bool | None:
+    """Query StorageDeviceSeekPenaltyProperty to detect SSD vs spinning HDD.
+
+    Returns True for SSD, False for a spinning disk, and None when the device
+    does not answer the query (common behind USB bridges and RAID drivers).
+    """
     letter = drive_letter.rstrip(":\\")
     vol_path = f"\\\\.\\{letter}:"
     handle = kernel32.CreateFileW(
@@ -286,7 +309,7 @@ def _detect_is_ssd(drive_letter: str) -> bool:
         None,
     )
     if handle == INVALID_HANDLE_VALUE or handle is None:
-        return False
+        return None
     try:
         query = STORAGE_PROPERTY_QUERY()
         query.PropertyId = 7  # StorageDeviceSeekPenaltyProperty
@@ -303,18 +326,20 @@ def _detect_is_ssd(drive_letter: str) -> bool:
             ctypes.byref(returned),
             None,
         )
-        if not ok:
-            return False
+        if not ok or returned.value < DEVICE_SEEK_PENALTY_DESCRIPTOR.IncursSeekPenalty.offset + 1:
+            return None
         # IncursSeekPenalty == 0 => SSD (no mechanical seek penalty)
         return desc.IncursSeekPenalty == 0
     except Exception:
-        return False
+        return None
     finally:
         kernel32.CloseHandle(handle)
 
 
 def list_real_drives() -> list[DriveSummary]:
     """Enumerate local fixed and removable Windows volumes safely."""
+    if not IS_WINDOWS:
+        return []
     buf = ctypes.create_unicode_buffer(512)
     length = kernel32.GetLogicalDriveStringsW(len(buf), buf)
     if length == 0:
@@ -363,6 +388,7 @@ def list_real_drives() -> list[DriveSummary]:
 
 def open_volume(drive_letter: str) -> int:
     r"""Open a raw volume handle (\\.\X:) for FSCTL queries and moves."""
+    _require_windows("Gerçek disk erişimi")
     letter = drive_letter.rstrip(":\\")
     path = f"\\\\.\\{letter}:"
     handle = kernel32.CreateFileW(
@@ -563,6 +589,7 @@ def open_file_for_defrag(file_path: str) -> tuple[int | None, int]:
     passes the handle on. Returns (handle, 0) or (None, win32_error). Close with
     close_file_handle.
     """
+    _require_windows("Dosya parça sorgusu")
     handle = kernel32.CreateFileW(
         to_win32_path(file_path),
         FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -660,6 +687,7 @@ def move_file_extents(
     file_handle: an open handle from open_file_for_defrag to reuse (left open); without it the
     file is opened and closed here. Returns (success, win32_error_code).
     """
+    _require_windows("Dosya taşıma")
     if cluster_count <= 0 or cluster_count > _MAX_DWORD:
         # MOVE_FILE_DATA.ClusterCount is a DWORD: never let ctypes silently truncate it
         return (False, 87)
@@ -697,6 +725,8 @@ def move_file_extents(
 
 def measure_file_read_speed_mb_s(file_path: str, max_bytes: int = 16 * 1024 * 1024) -> float | None:
     """Measure unbuffered sequential read speed (MB/s) bypassing OS page cache."""
+    if not IS_WINDOWS:
+        return None
     chunk_size = 512 * 1024  # 512 KB (multiple of 4KB/512B sector size)
     handle = kernel32.CreateFileW(
         to_win32_path(file_path),

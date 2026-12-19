@@ -490,8 +490,20 @@ class DriveSummary:
     filesystem: str
     total_bytes: int
     free_bytes: int
-    is_ssd: bool
+    is_ssd: bool | None  # None: the device did not report its type
     is_simulated: bool = False
+
+    @property
+    def is_ntfs(self) -> bool:
+        return self.filesystem.strip().upper() == "NTFS"
+
+    @property
+    def kind_label(self) -> str:
+        if self.is_simulated:
+            return "Simülasyon HDD"
+        if self.is_ssd is None:
+            return "Tür bilinmiyor"
+        return "SSD" if self.is_ssd else "HDD"
 
 
 @dataclass(slots=True)
@@ -508,7 +520,7 @@ class VolumeInfo:
     mft_start_lcn: int = 0
     mft_zone_start: int = 0
     mft_zone_end: int = 0
-    is_ssd: bool = False
+    is_ssd: bool | None = False  # None: unknown, treated as a spinning disk for pacing
     is_simulated: bool = False
     rpm_estimate: int = 7200
 

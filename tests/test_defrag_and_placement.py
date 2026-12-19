@@ -90,3 +90,20 @@ def test_defrag_executor_and_live_tick_diff() -> None:
     assert len(progress_events) > 0
     after_frags = sum(1 for f in backend.files if f.is_fragmented and not f.is_locked and not f.is_system)
     assert after_frags < before_frags
+
+
+def test_simulated_scan_with_progress_callback_does_not_deadlock() -> None:
+    """The UI scans with a progress callback that reads the bitmap mid-scan."""
+    import threading
+
+    backend = SimulatedHddBackend()
+    calls: list[int] = []
+    done = threading.Event()
+
+    def run() -> None:
+        backend.scan(progress_cb=lambda cur, tot, path, vi, bm: calls.append(len(bm)))
+        done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    assert done.wait(10), "simulated scan hung while reporting progress"
+    assert calls and all(n > 0 for n in calls)

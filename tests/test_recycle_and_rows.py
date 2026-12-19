@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from clustermap import win32_api
+from conftest import windows_only
 from clustermap.defrag_engine import (
     DefragExecutor,
     ZoneOptimizerExecutor,
@@ -108,6 +109,7 @@ def test_fast_defrag_skips_recycle_bin_and_routes_by_zone() -> None:
             assert [(e.vcn, e.lcn, e.length) for e in f.extents] == rb_extents_before[f.file_id]
 
 
+@windows_only
 def test_win32_empty_recycle_bin_binding_exists() -> None:
     assert callable(win32_api.empty_recycle_bin)
     assert win32_api.shell32.SHEmptyRecycleBinW is not None

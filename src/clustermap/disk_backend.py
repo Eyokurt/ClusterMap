@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import ntpath
 import os
 import random
 import threading
@@ -289,7 +290,7 @@ class SimulatedHddBackend(DiskBackend):
                 entry = FileEntry(
                     file_id=next_id,
                     path=path,
-                    name=os.path.basename(path),
+                    name=ntpath.basename(path),
                     size_bytes=clusters * self._bytes_per_cluster,
                     cluster_count=clusters,
                     extents=[Extent(vcn=0, lcn=lcn, length=clusters)],
@@ -400,7 +401,7 @@ class SimulatedHddBackend(DiskBackend):
                     entry = FileEntry(
                         file_id=next_id,
                         path=path,
-                        name=os.path.basename(path),
+                        name=ntpath.basename(path),
                         size_bytes=actual_cl * self._bytes_per_cluster,
                         cluster_count=actual_cl,
                         extents=extents,
@@ -426,7 +427,7 @@ class SimulatedHddBackend(DiskBackend):
                     r_entry = FileEntry(
                         file_id=next_id,
                         path=r_path,
-                        name=os.path.basename(r_path),
+                        name=ntpath.basename(r_path),
                         size_bytes=r_cl * self._bytes_per_cluster,
                         cluster_count=r_cl,
                         extents=[Extent(vcn=0, lcn=r_lcn, length=r_cl)],
