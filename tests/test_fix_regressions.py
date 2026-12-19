@@ -259,6 +259,7 @@ def test_group_placement_where_members_occupy_each_others_slots() -> None:
     # Place [A, B] starting exactly where B currently lives: A's slot overlaps B
     target = b.start_lcn
     vinfo = backend.volume_info
+    assert vinfo is not None
     free_idx = FreeSpaceIndex.from_bitmap_bytes(backend.get_bitmap_bytes(), vinfo.total_clusters)
     _reserve_mft_zone(free_idx, vinfo)
     immovable = _build_immovable_intervals(free_idx, backend.files, vinfo)

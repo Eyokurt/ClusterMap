@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from collections import Counter
 import datetime
-import os
 import ntpath
+import os
 import subprocess
 import sys
 import time
+from collections import Counter
 
 import numpy as np
-from PySide6.QtCore import QThread, Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import Qt, QThread, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut, QStandardItemModel
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -30,7 +30,6 @@ from PySide6.QtWidgets import (
 )
 
 from clustermap import win32_api
-from clustermap.session_log import get_session_logger
 from clustermap.defrag_engine import (
     DefragWorker,
     LiveWatcherWorker,
@@ -55,6 +54,7 @@ from clustermap.models import (
     VolumeInfo,
     is_recycle_bin_path,
 )
+from clustermap.session_log import get_session_logger
 from clustermap.speed_model import HddSpeedModel
 from clustermap.ui.bottom_tabs import BottomTabs
 from clustermap.ui.disk_map_widget import DiskMapWidget
@@ -481,9 +481,9 @@ class MainWindow(QMainWindow):
         sb.addPermanentWidget(self._progress_bar)
 
     def _build_shortcuts(self) -> None:
-        QShortcut(QKeySequence("F5"), self, activated=self.start_scan)
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._on_escape)
-        QShortcut(QKeySequence.StandardKey.Find, self, activated=self._bottom_tabs.focus_search)
+        QShortcut(QKeySequence("F5"), self).activated.connect(self.start_scan)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self).activated.connect(self._on_escape)
+        QShortcut(QKeySequence(QKeySequence.StandardKey.Find), self).activated.connect(self._bottom_tabs.focus_search)
 
     def _on_escape(self) -> None:
         if self._stop_btn.isEnabled():
@@ -585,6 +585,7 @@ class MainWindow(QMainWindow):
             real_drives = []
 
         model = self._drive_combo.model()
+        assert isinstance(model, QStandardItemModel)
         for d in real_drives:
             text = (
                 f"{d.drive_letter} {d.label} ({d.filesystem} · {d.kind_label} · "
@@ -1727,7 +1728,7 @@ class MainWindow(QMainWindow):
         if requested:
             self._status_lbl.setText("Durduruluyor... (süren taşıma tamamlanınca güvenle duracak)")
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def closeEvent(self, event) -> None:
         if self._closed:
             event.accept()
             return

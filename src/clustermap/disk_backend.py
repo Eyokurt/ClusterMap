@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 import ntpath
 import os
 import random
 import threading
 import time
-from typing import Callable
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import numpy as np
 
@@ -18,7 +18,6 @@ from clustermap import mft_reader, win32_api
 from clustermap.models import (
     Extent,
     FileEntry,
-    FileGroup,
     ProblematicFile,
     VolumeInfo,
     apply_slice_move_to_extents,

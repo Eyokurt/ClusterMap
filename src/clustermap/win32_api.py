@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import struct
 import sys
 import time
+from ctypes import wintypes
+from typing import Any
 
 from clustermap.models import DriveSummary, Extent
 
 IS_WINDOWS = sys.platform == "win32"
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True) if IS_WINDOWS else None
-shell32 = ctypes.WinDLL("shell32", use_last_error=True) if IS_WINDOWS else None
+# Any: ctypes resolves DLL exports at runtime, so there is nothing to type-check here.
+kernel32: Any = ctypes.WinDLL("kernel32", use_last_error=True) if IS_WINDOWS else None
+shell32: Any = ctypes.WinDLL("shell32", use_last_error=True) if IS_WINDOWS else None
 
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 GENERIC_READ = 0x80000000
@@ -347,7 +349,7 @@ def list_real_drives() -> list[DriveSummary]:
     if length == 0:
         return []
 
-    raw = buf[:length]
+    raw = ctypes.wstring_at(buf, length)
     drives: list[DriveSummary] = []
     for root in raw.split("\x00"):
         if not root:

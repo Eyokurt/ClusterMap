@@ -98,7 +98,7 @@ def test_zone_optimizer_handles_unmapped_clusters_and_mft_zone() -> None:
 
 def test_sliding_window_placer_handles_unmapped_clusters_and_extent_index_integrity() -> None:
     backend = SimulatedHddBackend()
-    vinfo = backend.scan()
+    backend.scan()
     backend._enforce_mft_zone = True
     _seed_obstacles(backend)
 

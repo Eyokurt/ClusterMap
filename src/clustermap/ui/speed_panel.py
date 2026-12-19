@@ -70,7 +70,7 @@ class SpeedCurveWidget(QWidget):
         self._new_mb_s = new_mb_s
         self.update()
 
-    def paintEvent(self, event) -> None:  # noqa: N802
+    def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 

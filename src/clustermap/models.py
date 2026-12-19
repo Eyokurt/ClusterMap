@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
-from operator import attrgetter
 from enum import Enum
+from operator import attrgetter
 from pathlib import PureWindowsPath
 
 
@@ -209,9 +209,19 @@ class TopFolderStat:
     is_special: bool = False
 
 
-def build_top_folder_stats(files: list["FileEntry"]) -> list[TopFolderStat]:
+@dataclass(slots=True)
+class _FolderBucket:
+    display_name: str
+    is_special: bool
+    file_count: int = 0
+    total_bytes: int = 0
+    fragmented_count: int = 0
+    movable_ids: list[int] = field(default_factory=list)
+
+
+def build_top_folder_stats(files: list[FileEntry]) -> list[TopFolderStat]:
     """Aggregate files by drive top-level folder in descending size order (TreeSize style)."""
-    buckets: dict[str, dict[str, object]] = {}
+    buckets: dict[str, _FolderBucket] = {}
     total_used_bytes = 0
 
     for f in files:
@@ -231,72 +241,45 @@ def build_top_folder_stats(files: list["FileEntry"]) -> list[TopFolderStat]:
 
         b = buckets.get(key)
         if b is None:
-            b = {
-                "display_name": disp,
-                "file_count": 0,
-                "total_bytes": 0,
-                "fragmented_count": 0,
-                "movable_ids": [],
-                "is_special": special,
-            }
+            b = _FolderBucket(display_name=disp, is_special=special)
             buckets[key] = b
-        b["file_count"] = int(b["file_count"]) + 1
-        b["total_bytes"] = int(b["total_bytes"]) + f.size_bytes
+        b.file_count += 1
+        b.total_bytes += f.size_bytes
         if f.is_fragmented:
-            b["fragmented_count"] = int(b["fragmented_count"]) + 1
+            b.fragmented_count += 1
         if not f.is_locked and not f.is_system:
-            cast_ids: list[int] = b["movable_ids"]  # type: ignore[assignment]
-            cast_ids.append(f.file_id)
+            b.movable_ids.append(f.file_id)
 
-    normal_items = [
-        (k, b) for k, b in buckets.items() if not bool(b["is_special"])
-    ]
-    special_items = [
-        (k, b) for k, b in buckets.items() if bool(b["is_special"])
-    ]
-    normal_items.sort(key=lambda kv: (-int(kv[1]["total_bytes"]), str(kv[1]["display_name"]).lower()))
-    special_items.sort(key=lambda kv: (-int(kv[1]["total_bytes"]), str(kv[1]["display_name"]).lower()))
+    def _order(kv: tuple[str, _FolderBucket]) -> tuple[int, str]:
+        return (-kv[1].total_bytes, kv[1].display_name.lower())
+
+    normal_items = sorted(((k, b) for k, b in buckets.items() if not b.is_special), key=_order)
+    special_items = sorted(((k, b) for k, b in buckets.items() if b.is_special), key=_order)
 
     denom = max(1, total_used_bytes)
     stats: list[TopFolderStat] = []
     for idx, (k, b) in enumerate(normal_items):
         rgb = FOLDER_PALETTE_RGB[idx % len(FOLDER_PALETTE_RGB)]
-        hex_c = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
-        sz = int(b["total_bytes"])
-        stats.append(
-            TopFolderStat(
-                key=k,
-                display_name=str(b["display_name"]),
-                file_count=int(b["file_count"]),
-                total_bytes=sz,
-                fragmented_count=int(b["fragmented_count"]),
-                share_percent=(sz / denom) * 100.0,
-                rgb=rgb,
-                hex_color=hex_c,
-                movable_ids=list(b["movable_ids"]),  # type: ignore[arg-type]
-                is_special=False,
-            )
-        )
-
+        stats.append(_folder_stat(k, b, rgb, denom))
     for k, b in special_items:
         rgb = (225, 29, 72) if k == "__system__" else (100, 116, 139)
-        hex_c = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
-        sz = int(b["total_bytes"])
-        stats.append(
-            TopFolderStat(
-                key=k,
-                display_name=str(b["display_name"]),
-                file_count=int(b["file_count"]),
-                total_bytes=sz,
-                fragmented_count=int(b["fragmented_count"]),
-                share_percent=(sz / denom) * 100.0,
-                rgb=rgb,
-                hex_color=hex_c,
-                movable_ids=list(b["movable_ids"]),  # type: ignore[arg-type]
-                is_special=True,
-            )
-        )
+        stats.append(_folder_stat(k, b, rgb, denom))
     return stats
+
+
+def _folder_stat(key: str, b: _FolderBucket, rgb: tuple[int, int, int], denom: int) -> TopFolderStat:
+    return TopFolderStat(
+        key=key,
+        display_name=b.display_name,
+        file_count=b.file_count,
+        total_bytes=b.total_bytes,
+        fragmented_count=b.fragmented_count,
+        share_percent=(b.total_bytes / denom) * 100.0,
+        rgb=rgb,
+        hex_color=f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}",
+        movable_ids=list(b.movable_ids),
+        is_special=b.is_special,
+    )
 
 
 def classify_file(path: str, is_system: bool = False, is_locked: bool = False) -> FileGroup:

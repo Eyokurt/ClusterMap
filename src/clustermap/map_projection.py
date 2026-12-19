@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import math
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from clustermap.models import (
+    GROUP_META,
     Extent,
     FileEntry,
     FileGroup,
-    GROUP_META,
     build_top_folder_stats,
     get_top_level_folder,
     is_recycle_bin_path,

@@ -85,7 +85,7 @@ def test_defrag_executor_and_live_tick_diff() -> None:
 
     progress_events = []
     executor = DefragExecutor(backend)
-    moved, errs = executor.run(progress_cb=lambda p: progress_events.append(p))
+    moved, _errs = executor.run(progress_cb=lambda p: progress_events.append(p))
     assert moved > 0
     assert len(progress_events) > 0
     after_frags = sum(1 for f in backend.files if f.is_fragmented and not f.is_locked and not f.is_system)
@@ -101,7 +101,7 @@ def test_simulated_scan_with_progress_callback_does_not_deadlock() -> None:
     done = threading.Event()
 
     def run() -> None:
-        backend.scan(progress_cb=lambda cur, tot, path, vi, bm: calls.append(len(bm)))
+        backend.scan(progress_cb=lambda cur, tot, path, vi, bm: calls.append(len(bm) if bm is not None else 0))
         done.set()
 
     threading.Thread(target=run, daemon=True).start()

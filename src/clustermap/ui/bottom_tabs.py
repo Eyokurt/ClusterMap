@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from clustermap.models import FileEntry, GROUP_META, ProblematicFile
+from clustermap.models import GROUP_META, FileEntry, ProblematicFile
 from clustermap.ui.group_legend_panel import MIME_SELECTION
 from clustermap.ui.icons import make_icon
 from clustermap.ui.theme import (
@@ -55,12 +55,12 @@ class _DraggableFileTable(QTableWidget):
         self._drag_start = QPoint()
         self.drag_allowed = True
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802
+    def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_start = event.pos()
         super().mousePressEvent(event)
 
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+    def mouseMoveEvent(self, event) -> None:
         if not (event.buttons() & Qt.MouseButton.LeftButton) or not self.drag_allowed:
             return
         if (event.pos() - self._drag_start).manhattanLength() < 8:
