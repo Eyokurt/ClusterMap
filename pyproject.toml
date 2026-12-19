@@ -1,28 +1,112 @@
-[build-system]
-requires = ["setuptools>=68.0"]
-build-backend = "setuptools.build_meta"
-
 [project]
 name = "clustermap"
 version = "0.1.0"
 description = "Interactive Windows NTFS disk cluster visualizer, drag-and-drop placer, and transparent defragmenter"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Eyokurt" }]
+keywords = [
+    "ntfs",
+    "defragmentation",
+    "defrag",
+    "disk",
+    "cluster-map",
+    "hdd",
+    "visualization",
+    "pyside6",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Win32 (MS Windows)",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: System Administrators",
+    "Natural Language :: Turkish",
+    "Operating System :: Microsoft :: Windows :: Windows 10",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Filesystems",
+    "Topic :: System :: Systems Administration",
+    "Topic :: Utilities",
+]
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "PySide6>=6.7.0",
     "numpy>=1.26.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Eyokurt/ClusterMap"
+Repository = "https://github.com/Eyokurt/ClusterMap"
+Issues = "https://github.com/Eyokurt/ClusterMap/issues"
+
+[build-system]
+# 77+ understands the SPDX `license` string and `license-files` below.
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
 ]
 
 [project.scripts]
+clustermap = "clustermap.__main__:main"
 disk-atlas = "clustermap.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.uv]
+# uv.lock uses lockfile revision 5; older uv releases cannot read it.
+required-version = ">=0.9"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "SIM", # flake8-simplify
+    "RUF", # ruff-specific
+]
+ignore = [
+    "E501",   # long Turkish UI strings and tooltips are left unwrapped
+    "RUF001", # Turkish letters (ı, ş, ğ) in strings are not ambiguous here
+    "RUF002",
+    "RUF003",
+    "B905",   # zip(strict=...) would change behaviour on existing call sites
+    "UP042",  # switching Enum(str) to StrEnum changes str() output
+    "SIM102", # separate nested conditions often read clearer than one long `and`
+    "SIM108", # if/else assignment is kept where it reads clearer than a ternary
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["clustermap"]
+
+[tool.ty.environment]
+python-version = "3.12"
+# The code runs on Windows (real drives) and Linux (simulation): check both.
+python-platform = "all"
+
+[tool.ty.src]
+include = ["src", "tests"]
