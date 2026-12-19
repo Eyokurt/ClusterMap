@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
 import struct
 import threading
-from typing import Callable
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 
 from clustermap import win32_api
 from clustermap.models import (
@@ -124,7 +124,7 @@ def decode_data_runs(
 
 
 def parse_mft_record(
-    raw_record: bytes | bytearray,
+    raw_record: bytes | bytearray | memoryview,
     record_num: int,
     bytes_per_sector: int = 512,
 ) -> ParsedMftRecord | None:

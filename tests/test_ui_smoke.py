@@ -17,6 +17,7 @@ from clustermap.ui.theme import APP_QSS
 
 def test_ui_smoke_and_screenshot(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication([])
+    assert isinstance(app, QApplication)
     app.setStyle("Fusion")
     app.setStyleSheet(APP_QSS)
 

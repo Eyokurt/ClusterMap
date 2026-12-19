@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
-from collections import Counter
-from dataclasses import dataclass, field, replace
-from operator import attrgetter, itemgetter
-import os
 import ntpath
 import threading
 import time
-from typing import Callable
+from bisect import bisect_left, bisect_right
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from operator import attrgetter, itemgetter
 
 import numpy as np
 from PySide6.QtCore import QThread, Signal
@@ -18,7 +17,6 @@ from PySide6.QtCore import QThread, Signal
 from clustermap import win32_api
 from clustermap.disk_backend import DiskBackend, DryRunBackend, SimulatedHddBackend
 from clustermap.map_projection import DiskMapGrid
-from clustermap.session_log import get_session_logger
 from clustermap.models import (
     OPTIMAL_ZONE_ORDER,
     DefragMode,
@@ -37,6 +35,7 @@ from clustermap.models import (
     get_top_level_folder,
     is_recycle_bin_path,
 )
+from clustermap.session_log import get_session_logger
 from clustermap.speed_model import HddSpeedModel
 
 
@@ -337,9 +336,7 @@ class FreeSpaceIndex:
 
         while left_b >= 0 or right_b < n_blocks:
             if left_b >= 0:
-                if best_dist < 10**18 and (self._block_max_end[left_b] - length) <= (preferred_lcn - best_dist):
-                    left_b = -1
-                elif has_forb and f_start <= 0 and self._block_max_end[left_b] <= f_end:
+                if (best_dist < 10**18 and (self._block_max_end[left_b] - length) <= (preferred_lcn - best_dist)) or (has_forb and f_start <= 0 and self._block_max_end[left_b] <= f_end):
                     left_b = -1
                 else:
                     if self._block_max_len[left_b] >= length and not (
@@ -351,9 +348,7 @@ class FreeSpaceIndex:
                     left_b -= 1
 
             if right_b < n_blocks:
-                if best_dist < 10**18 and (self._block_mins[right_b] - preferred_lcn) > best_dist:
-                    right_b = n_blocks
-                elif has_forb and f_end >= self.total_clusters and self._block_mins[right_b] >= f_start:
+                if (best_dist < 10**18 and (self._block_mins[right_b] - preferred_lcn) > best_dist) or (has_forb and f_end >= self.total_clusters and self._block_mins[right_b] >= f_start):
                     right_b = n_blocks
                 else:
                     if self._block_max_len[right_b] >= length and not (
@@ -435,9 +430,7 @@ class FreeSpaceIndex:
             return
 
         b = bisect_left(self._block_mins, start)
-        if b == len(self._blocks):
-            b -= 1
-        elif b > 0 and self._block_max_end[b - 1] >= start:
+        if b == len(self._blocks) or (b > 0 and self._block_max_end[b - 1] >= start):
             b -= 1
 
         blk = self._blocks[b]
@@ -645,8 +638,8 @@ def diff_bitmap_bytes(
     added_lcns = flat_lcns[(added_bits == 1) & valid]
     freed_lcns = flat_lcns[(freed_bits == 1) & valid]
 
-    total_added = int(len(added_lcns))
-    total_freed = int(len(freed_lcns))
+    total_added = len(added_lcns)
+    total_freed = len(freed_lcns)
     if total_added > max_samples:
         step = max(1, total_added // max_samples)
         added_lcns = added_lcns[::step][:max_samples]
@@ -712,7 +705,7 @@ def _allocated_intervals(extents: list[Extent]) -> list[tuple[int, int]]:
 
 def _apply_extent_change(
     free_idx: FreeSpaceIndex,
-    extent_idx: "ExtentIndex | None",
+    extent_idx: ExtentIndex | None,
     file_entry: FileEntry,
     old_extents: list[Extent],
     zone: tuple[int, int] | None,
@@ -737,8 +730,8 @@ def _apply_extent_change(
     for s, n in added:
         free_idx.mark_allocated(s, n)
     if extent_idx is not None:
-        extent_idx.remove_file(file_entry, [Extent(0, l, n) for l, n in gone])
-        extent_idx.add_extents(file_entry, [Extent(0, l, n) for l, n in added])
+        extent_idx.remove_file(file_entry, [Extent(0, lcn, n) for lcn, n in gone])
+        extent_idx.add_extents(file_entry, [Extent(0, lcn, n) for lcn, n in added])
 
 
 def _copy_extents(extents: list[Extent]) -> list[Extent]:
@@ -815,7 +808,7 @@ def _evacuate_vcn_range_chunked(
     start_vcn: int,
     length: int,
     free_idx: FreeSpaceIndex,
-    extent_idx: "ExtentIndex",
+    extent_idx: ExtentIndex,
     total_clusters: int,
     forbidden_range: tuple[int, int],
     prefer_lcn: int,
@@ -2053,7 +2046,7 @@ class PlacementPlanner:
         win_start: int,
         win_end: int,
         free_idx: FreeSpaceIndex,
-        extent_idx: "ExtentIndex",
+        extent_idx: ExtentIndex,
         zone: tuple[int, int] | None,
         evac_hint: int,
         errors: list[ProblematicFile],
@@ -3432,7 +3425,7 @@ class SlidingWindowPlacer:
                                     else:
                                         occ_segs = extract_vcn_slice_lcns(occ.extents, ov_vcn, ov_len)
                                         locked_intervals = _merge_intervals(
-                                            locked_intervals + [(l, l + ln) for l, ln in occ_segs]
+                                            locked_intervals + [(lcn, lcn + ln) for lcn, ln in occ_segs]
                                         )
                                     occ_blocked = True
                                     break
@@ -4020,7 +4013,7 @@ class SmartThreePhaseOptimizer:
                                         cursor = max(cursor, win_end)
                                     else:
                                         locked_intervals = _merge_intervals(
-                                            locked_intervals + [(l, l + ln) for l, ln in old_occ_segs]
+                                            locked_intervals + [(lcn, lcn + ln) for lcn, ln in old_occ_segs]
                                         )
                                     occ_blocked = True
                                     break

@@ -9,7 +9,7 @@ A transparent disk map, drag-and-drop file placer and defragmentation engine for
 ![Python](https://img.shields.io/badge/Python-3.12%20%7C%203.13-3776AB?logo=python&logoColor=white)
 ![PySide6](https://img.shields.io/badge/Qt-PySide6-41CD52?logo=qt&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
-![Linux](https://img.shields.io/badge/Linux-simulation-FCC624?logo=linux&logoColor=black)
+![Linux](https://img.shields.io/badge/Linux-ext4%20%7C%20XFS%20%7C%20btrfs%20view--only-FCC624?logo=linux&logoColor=black)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 <img src="docs/img/main.png" alt="ClusterMap main window" width="100%">
@@ -37,7 +37,7 @@ Windows ships **Optimize Drives** (`defrag.exe`). Linux has per-filesystem tools
 
 | | ClusterMap | Windows Optimize Drives | Linux (`e4defrag`, `xfs_fsr`, `btrfs defrag`) |
 | --- | --- | --- | --- |
-| Filesystems | NTFS | NTFS, ReFS (limited) | ext4 / XFS / Btrfs, each with its own tool |
+| Filesystems | NTFS (Linux: ext4 / XFS / btrfs, view only) | NTFS, ReFS (limited) | ext4 / XFS / Btrfs, each with its own tool |
 | Visual cluster map | Yes, live, zoomable | No (removed after Windows XP) | No |
 | See which file is where | Yes, per file and per folder | No | No (`filefrag` lists extents as text) |
 | Choose where a file goes | Yes, drag and drop to any row | No | No |
@@ -54,7 +54,7 @@ Windows ships **Optimize Drives** (`defrag.exe`). Linux has per-filesystem tools
 **Use the built-in tool** when you just want the disk kept healthy on a schedule.
 **Use ClusterMap** when you want to see the layout, put a game or a project folder on the fastest part of an HDD, or understand why a disk is slow.
 
-> On Linux, ClusterMap currently runs in simulation mode only. It does not read or move files on ext4, XFS or Btrfs.
+> On Linux, ClusterMap shows the layout of ext4, XFS and btrfs volumes but never moves anything on them (see [Linux](#linux)).
 
 ## Features
 
@@ -109,10 +109,12 @@ This is the same API that Windows Optimize Drives uses. The filesystem performs 
 | NTFS SSD | Scan and view; warning before any move |
 | NTFS, type unknown | Shown as unknown (common behind USB bridges and RAID drivers); warning before any move |
 | FAT32 / exFAT / ReFS | Listed but disabled. Only NTFS is supported |
+| ext4 / XFS / btrfs (Linux) | View only: scan, map, preview. Every write is refused |
+| btrfs on several devices, RAID0/5/6/10 | Listed but disabled |
 
 ## Installation
 
-**Requirements:** Windows 10/11 x64 (Linux: simulation only), Python 3.12 or 3.13, and [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`.
+**Requirements:** Windows 10/11 x64 (Linux: ext4/XFS/btrfs view only), Python 3.12 or 3.13, and [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`.
 
 ```powershell
 git clone https://github.com/Eyokurt/ClusterMap.git
@@ -123,21 +125,53 @@ uv pip install -e ".[dev]"
 
 | Command | What it does |
 | --- | --- |
+| `uv run clustermap` | Start the app (same as `uv run python -m clustermap`) |
 | `.\run.bat` | Start in simulation mode (no Administrator rights needed) |
 | `.\run_as_admin.bat` | Start elevated, for real NTFS drives |
 | `uv run pytest -v` | Run the test suite |
 
-### Linux and macOS
+### Linux
 
-The real-disk features depend on the Windows NTFS API. On other systems the app runs with the `SIM:` drive only: real drives are not listed and no device is opened.
+On Linux, mounted **ext4**, **XFS** and **btrfs** volumes appear in the drive list marked *view only*. ClusterMap reads each file's layout with the `FIEMAP` ioctl, which works on any file you can read. ext4 and XFS need no root access and no block device is opened; btrfs needs one read-only step as root (below). You get the cluster map, fragment counts, the folder legend and the dry-run preview. Optimize, drag-and-drop, packing and emptying the trash are disabled, and the backend refuses any move, because Linux has no safe interface for putting a file at a chosen physical position.
+
+Limits:
+
+- **ext4/XFS metadata is not drawn.** Inode tables, the journal and XFS allocation groups are not files, so they appear as free space. The log reports how much used space the map does not cover.
+- **Unreadable files are skipped** (for example `lost+found` or other users' private files) and listed under *Problems & Locked*.
+- **Virtual devices** (LVM, LUKS, RAID, loop) are marked as such: block numbers there are positions in the virtual device, not on the platter.
+- **btrfs asks for your password.** FIEMAP returns btrfs logical addresses. To turn them into disk positions, ClusterMap reads the chunk tree once with `pkexec btrfs inspect-internal dump-tree -t chunk <device>` (read-only) and caches it until the filesystem allocates or frees a chunk. Metadata chunks are drawn as system areas.
+- **btrfs limits.** Only single-device filesystems with the `single`, `DUP` or `RAID1` profile are supported (mirrored data is drawn at its first copy). Blocks shared by snapshots or reflinks are drawn once and reported in the log. Compressed files are drawn at their uncompressed size, so their footprint is approximate. When only subvolumes are mounted (for example `@` on `/` and `@home` on `/home`), every mounted subvolume is scanned, while unmounted nested subvolumes and snapshots are skipped so the same files are not listed many times. Mounting the top-level subvolume (`subvolid=5`) shows everything.
+- The preview shows a hypothetical layout that can only be applied on Windows.
+
+On macOS and other systems, the app runs with the `SIM:` drive only.
 
 ```bash
 uv sync --extra dev
-uv run python -m clustermap
+uv run clustermap
 uv run pytest
 ```
 
-Tests that need the Windows API are marked `windows_only`, and tests of the Linux fallback are marked `linux_only` (see `tests/conftest.py`). Each set is skipped on the other platform.
+Tests that need the Windows API are marked `windows_only`, and tests of the Linux backend and fallback are marked `linux_only` (see `tests/conftest.py`). Each set is skipped on the other platform.
+
+### Checks and CI
+
+CI (`.github/workflows/ci.yml`) runs on every push and pull request: ruff and ty, the test suite on Linux and Windows with Python 3.12 and 3.13, then a wheel build that is installed and imported in a clean environment. The same checks locally:
+
+```bash
+uv sync --locked --extra dev
+uv run ruff check src tests
+uv run ty check
+uv run pytest
+uv build
+```
+
+Workflow files are checked locally, not in CI, with actionlint, zizmor and pinact (every action must be pinned to a full commit SHA):
+
+```bash
+uvx --from actionlint-py actionlint
+uvx zizmor .github/workflows
+go run github.com/suzuki-shunsuke/pinact/v5/cmd/pinact@v5.0.2 run --check
+```
 
 ## Keyboard shortcuts
 
@@ -151,7 +185,7 @@ Tests that need the Windows API are marked `windows_only`, and tests of the Linu
 ## Contributors
 
 - [@Eyokurt](https://github.com/Eyokurt)
-- [@mertemr](https://github.com/mertemr): read-only mode, write safety, Linux simulation
+- [@mertemr](https://github.com/mertemr): read-only mode, write safety, Linux support (simulation, ext4/XFS/btrfs viewer), CI
 
 ## License
 

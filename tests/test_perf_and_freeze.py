@@ -7,7 +7,6 @@ import numpy as np
 from clustermap.defrag_engine import (
     DefragExecutor,
     FreeSpaceIndex,
-    _unpack_bitmap_array,
     diff_bitmap_bytes,
 )
 from clustermap.disk_backend import SimulatedHddBackend
@@ -169,8 +168,8 @@ def test_binary_search_interval_helpers_match_bruteforce_and_scale() -> None:
     t0 = time.perf_counter()
     for q in range(5_000):
         c = q * 195
-        s, l = _find_next_obstacle_free_span(obs, c, 4, 12, 1_500_000)
-        assert s >= c and l >= 4
+        s, ln = _find_next_obstacle_free_span(obs, c, 4, 12, 1_500_000)
+        assert s >= c and ln >= 4
         adv = ZoneOptimizerExecutor._advance_past_locked(obs, c, 4)
         assert adv >= c
     elapsed = time.perf_counter() - t0
