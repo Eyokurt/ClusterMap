@@ -158,7 +158,7 @@ def test_linux_ui_is_simulation_only(win) -> None:
     assert not model.item(last).isEnabled()
 
     assert "Simülasyon" in win._admin_badge.text()
-    assert not win._elevate_action.isVisible()
+    assert not win._elevate_btn.isVisible()
 
 
 @linux_only
@@ -169,3 +169,4 @@ def test_linux_real_disk_calls_fail_cleanly() -> None:
         win32_api.get_file_extents("C:\\x.bin")
     with pytest.raises(OSError, match="yalnızca Windows"):
         win32_api.move_file_extents(0, "C:\\x.bin", 0, 0, 1)
+    assert win32_api.relaunch_elevated("python", "-m clustermap") is False

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 import datetime
+import os
 import ntpath
 import subprocess
 import sys
@@ -614,7 +615,8 @@ class MainWindow(QMainWindow):
                 f"background-color: #2b1d0e; color: {WARNING}; border: 1px solid {WARNING}; "
                 f"border-radius: 4px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
             )
-            self._elevate_action.setVisible(False)
+            self._admin_badge.setVisible(True)
+            self._elevate_btn.setVisible(False)
             return
         admin = win32_api.is_admin()
         if admin:
