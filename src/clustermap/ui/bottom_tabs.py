@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import heapq
 import json
-import os
+import ntpath
 
 from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
 from PySide6.QtGui import QColor, QDrag
@@ -331,6 +331,6 @@ class BottomTabs(QTabWidget):
         first = self._file_by_id.get(ids[0])
         if first is None:
             return
-        folder = os.path.dirname(first.path)
+        folder = ntpath.dirname(first.path)
         if folder:
             self.pack_folder_requested.emit(folder)

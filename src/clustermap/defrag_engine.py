@@ -5,7 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import Counter
 from dataclasses import replace
-import os
+import ntpath
 import threading
 import time
 from typing import Callable
@@ -1404,7 +1404,7 @@ class ZoneOptimizerExecutor:
         movable.sort(
             key=lambda f: (
                 group_rank.get(f.group, len(OPTIMAL_ZONE_ORDER)),
-                os.path.dirname(f.path).lower(),
+                ntpath.dirname(f.path).lower(),
                 f.name.lower(),
             )
         )
@@ -2108,7 +2108,7 @@ class SmartThreePhaseOptimizer:
         file_sub: dict[int, str] = {}
         for f in movable:
             top_d = get_top_level_folder(f.path)
-            sub_d = os.path.dirname(f.path).lower()
+            sub_d = ntpath.dirname(f.path).lower()
             file_top[f.file_id] = top_d
             file_sub[f.file_id] = sub_d
             subfolder_clusters[sub_d] = subfolder_clusters.get(sub_d, 0) + f.cluster_count
@@ -2797,7 +2797,7 @@ def run_optimization_preview(
             sim_phase = "[ÖNİZLEME · Diske yazılmıyor] Faz 3/3 · Küçük üst klasörler simüle ediliyor"
         else:
             sim_phase = "[ÖNİZLEME · Diske yazılmıyor] Yerleşim simüle ediliyor"
-        fname = os.path.basename(p.current_file) if p.current_file else ""
+        fname = ntpath.basename(p.current_file) if p.current_file else ""
         counts = f"({p.processed_files:,}/{p.total_files:,})"
         progress_cb(pct, f"{sim_phase} {counts}: {fname}" if fname else f"{sim_phase} {counts}")
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 import datetime
-import os
+import ntpath
 import subprocess
 import sys
 import time
@@ -699,7 +699,7 @@ class MainWindow(QMainWindow):
         self._map_widget.set_active_transfer(
             p.source_lcn if p.source_lcn >= 0 else None,
             p.target_lcn if p.target_lcn >= 0 else None,
-            label=os.path.basename(p.current_file) if p.current_file else "",
+            label=ntpath.basename(p.current_file) if p.current_file else "",
             cluster_count=p.moved_file.cluster_count if p.moved_file is not None else 0,
             speed_mb_s=p.speed_mb_s,
         )
@@ -1006,11 +1006,11 @@ class MainWindow(QMainWindow):
         files = [
             f
             for f in self._backend.files
-            if os.path.dirname(f.path).rstrip("\\").lower() == norm_folder
+            if ntpath.dirname(f.path).rstrip("\\").lower() == norm_folder
             and not is_recycle_bin_path(f.path)
         ]
         if files:
-            folder_name = os.path.basename(folder.rstrip("\\")) or folder
+            folder_name = ntpath.basename(folder.rstrip("\\")) or folder
             self.start_sliding_placement(f"Klasör: {folder_name} ({len(files)} dosya)", files)
 
     def start_sliding_placement(
