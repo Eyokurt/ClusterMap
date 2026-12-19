@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from clustermap.models import GROUP_META, FileEntry, ProblematicFile
+from clustermap.models import GROUP_META, FileEntry, ProblematicFile, display_path
 from clustermap.ui.group_legend_panel import MIME_SELECTION
 from clustermap.ui.icons import make_icon
 from clustermap.ui.theme import (
@@ -332,9 +332,9 @@ class BottomTabs(QTabWidget):
             status_item = QTableWidgetItem(status_text)
             status_item.setForeground(QColor(status_color))
 
-            path_item = QTableWidgetItem(f.path)
+            path_item = QTableWidgetItem(display_path(f.path))
             path_item.setForeground(QColor(TEXT_SECONDARY))
-            path_item.setToolTip(f.path)
+            path_item.setToolTip(display_path(f.path))
 
             for col, it in enumerate(
                 (name_item, grp_item, size_item, frag_item, lcn_item, status_item, path_item)
@@ -362,10 +362,10 @@ class BottomTabs(QTabWidget):
         self._prob_table.setUpdatesEnabled(False)
         self._prob_table.setRowCount(len(shown))
         for r, p in enumerate(shown):
-            path_item = QTableWidgetItem(p.path)
+            path_item = QTableWidgetItem(display_path(p.path))
             size_item = QTableWidgetItem(format_bytes(p.size_bytes))
             frag_item = QTableWidgetItem(str(p.fragments))
-            path_item.setToolTip(p.path)
+            path_item.setToolTip(display_path(p.path))
             code_item = QTableWidgetItem(str(p.win32_error))
             code_item.setForeground(QColor(DANGER))
             code_item.setFont(self._mono)
@@ -396,9 +396,9 @@ class BottomTabs(QTabWidget):
             size_item = QTableWidgetItem(format_bytes(f.size_bytes))
             frag_item = QTableWidgetItem(str(f.fragment_count))
             lcn_item = QTableWidgetItem(f"{f.start_lcn:,}–{f.end_lcn:,}")
-            path_item = QTableWidgetItem(f.path)
+            path_item = QTableWidgetItem(display_path(f.path))
             path_item.setForeground(QColor(TEXT_SECONDARY))
-            path_item.setToolTip(f.path)
+            path_item.setToolTip(display_path(f.path))
             for it in (size_item, frag_item, lcn_item):
                 it.setFont(self._mono)
             for c_idx, it in enumerate((name_item, grp_item, size_item, frag_item, lcn_item, path_item)):

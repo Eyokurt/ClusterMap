@@ -147,17 +147,21 @@ def test_linux_host_has_no_real_disk_access() -> None:
 
 
 @linux_only
-def test_linux_ui_is_simulation_only(win) -> None:
+def test_linux_ui_without_ext4_or_xfs_is_simulation_only(win, monkeypatch) -> None:
+    from clustermap.ui import main_window
+
+    monkeypatch.setattr(main_window, "list_linux_drives", lambda: [])
+    win._populate_drives()
     items = [win._drive_combo.itemData(i) for i in range(win._drive_combo.count())]
     summaries = [d for d in items if isinstance(d, DriveSummary)]
     assert [d.drive_letter for d in summaries] == ["SIM:"]
 
     model = win._drive_combo.model()
     last = win._drive_combo.count() - 1
-    assert "yalnızca Windows" in win._drive_combo.itemText(last)
+    assert "ext4/XFS" in win._drive_combo.itemText(last)
     assert not model.item(last).isEnabled()
 
-    assert "Simülasyon" in win._admin_badge.text()
+    assert "yalnızca görüntüleme" in win._admin_badge.text()
     assert not win._elevate_btn.isVisible()
 
 
@@ -165,8 +169,8 @@ def test_linux_ui_is_simulation_only(win) -> None:
 def test_linux_real_disk_calls_fail_cleanly() -> None:
     assert win32_api.kernel32 is None and win32_api.shell32 is None
     assert win32_api.measure_file_read_speed_mb_s("C:\\x.bin") is None
+    assert win32_api.relaunch_elevated("python", "-m clustermap") is False
     with pytest.raises(OSError, match="yalnızca Windows"):
         win32_api.get_file_extents("C:\\x.bin")
     with pytest.raises(OSError, match="yalnızca Windows"):
         win32_api.move_file_extents(0, "C:\\x.bin", 0, 0, 1)
-    assert win32_api.relaunch_elevated("python", "-m clustermap") is False

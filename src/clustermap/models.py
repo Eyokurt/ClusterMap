@@ -157,17 +157,49 @@ def is_recycle_bin_path(path: str) -> bool:
     )
 
 
+# "/./" marks where the scanned mount ends (a no-op in POSIX paths), so the top-level folder
+# of "/home/./user/x" is "user" rather than "home".
+POSIX_VOLUME_ROOT_MARK = "/./"
+
+
+def posix_volume_path(mountpoint: str, relative: str) -> str:
+    """Build the path a Linux backend stores for `relative` (no leading '/') on `mountpoint`."""
+    if mountpoint == "/":
+        return "/" + relative
+    return mountpoint.rstrip("/") + POSIX_VOLUME_ROOT_MARK + relative
+
+
+def display_path(path: str) -> str:
+    """The path as the user knows it: drops the Linux volume-root marker."""
+    if path.startswith("/"):
+        return path.replace(POSIX_VOLUME_ROOT_MARK, "/", 1)
+    return path
+
+
+def _volume_parts(path: str) -> list[str]:
+    """Split a volume path into [volume root, component, ...] for Windows and POSIX paths."""
+    if path.startswith("/"):
+        root, mark, rest = path.partition(POSIX_VOLUME_ROOT_MARK)
+        if not mark:
+            root, rest = "/", path[1:]
+        return [root, *(p for p in rest.split("/") if p)]
+    return [p for p in path.replace("/", "\\").split("\\") if p]
+
+
 def get_top_level_folder(path: str) -> str:
     """Return normalized drive top-level folder (e.g. 'd:\\gta6') or '' for root-level files."""
-    parts = [p for p in path.replace("/", "\\").split("\\") if p]
-    if len(parts) >= 3:
-        return f"{parts[0]}\\{parts[1]}".lower()
-    return ""
+    parts = _volume_parts(path)
+    if len(parts) < 3:
+        return ""
+    if path.startswith("/"):
+        # POSIX names are case-sensitive: do not fold case
+        return f"{parts[0].rstrip('/')}/{parts[1]}"
+    return f"{parts[0]}\\{parts[1]}".lower()
 
 
 def get_top_level_display_name(path: str) -> str:
     """Return original-case top-level folder name (e.g. 'GTA6') or '(Kök Dosyalar)'."""
-    parts = [p for p in path.replace("/", "\\").split("\\") if p]
+    parts = _volume_parts(path)
     if len(parts) >= 3:
         return parts[1]
     return "(Kök Dosyalar)"
@@ -475,10 +507,24 @@ class DriveSummary:
     free_bytes: int
     is_ssd: bool | None  # None: the device did not report its type
     is_simulated: bool = False
+    # "ntfs": Windows NTFS volume (FSCTL backend); "linux": ext4/XFS/btrfs mount, view only
+    backend_kind: str = "ntfs"
+    unsupported_reason: str = ""  # set when the drive is listed but cannot be scanned
 
     @property
     def is_ntfs(self) -> bool:
         return self.filesystem.strip().upper() == "NTFS"
+
+    @property
+    def is_linux(self) -> bool:
+        return self.backend_kind == "linux"
+
+    @property
+    def is_supported(self) -> bool:
+        """Whether ClusterMap has a backend that can scan this drive."""
+        if self.unsupported_reason:
+            return False
+        return self.is_simulated or self.is_linux or self.is_ntfs
 
     @property
     def kind_label(self) -> str:
@@ -506,6 +552,8 @@ class VolumeInfo:
     is_ssd: bool | None = False  # None: unknown, treated as a spinning disk for pacing
     is_simulated: bool = False
     rpm_estimate: int = 7200
+    # True when the backend can only view the volume (Linux ext4/XFS/btrfs): every write is refused
+    is_read_only: bool = False
 
 
 @dataclass(slots=True)

@@ -40,6 +40,7 @@ from clustermap.defrag_engine import (
     SlidingPlacementWorker,
 )
 from clustermap.disk_backend import DiskBackend, SimulatedHddBackend, WindowsNtfsBackend
+from clustermap.linux_backend import READ_ONLY_REASON, LinuxReadOnlyBackend, list_linux_drives
 from clustermap.map_projection import DiskMapGrid
 from clustermap.models import (
     DefragMode,
@@ -583,6 +584,8 @@ class MainWindow(QMainWindow):
             real_drives = win32_api.list_real_drives()
         except Exception:
             real_drives = []
+        if not win32_api.IS_WINDOWS:
+            real_drives += list_linux_drives()
 
         model = self._drive_combo.model()
         assert isinstance(model, QStandardItemModel)
@@ -591,14 +594,18 @@ class MainWindow(QMainWindow):
                 f"{d.drive_letter} {d.label} ({d.filesystem} · {d.kind_label} · "
                 f"{format_bytes(d.free_bytes)} boş / {format_bytes(d.total_bytes)})"
             )
-            if not d.is_ntfs:
+            if d.unsupported_reason:
+                text += f" — {d.unsupported_reason}"
+            elif d.is_linux:
+                text += " — yalnızca görüntüleme"
+            elif not d.is_supported:
                 text += " — NTFS değil, desteklenmiyor"
             self._drive_combo.addItem(text, d)
-            if not d.is_ntfs:
+            if not d.is_supported:
                 model.item(self._drive_combo.count() - 1).setEnabled(False)
 
-        if not win32_api.IS_WINDOWS:
-            self._drive_combo.addItem("Gerçek diskler yalnızca Windows'ta desteklenir", None)
+        if not win32_api.IS_WINDOWS and not any(d.is_linux for d in real_drives):
+            self._drive_combo.addItem("Bağlı ext4/XFS/btrfs sürücü yok (Linux'ta bunlar görüntülenir)", None)
             model.item(self._drive_combo.count() - 1).setEnabled(False)
 
         # The closed combo may elide long names; the popup always shows them in full
@@ -611,7 +618,7 @@ class MainWindow(QMainWindow):
 
     def _update_admin_badge(self) -> None:
         if not win32_api.IS_WINDOWS:
-            self._admin_badge.setText("Yalnızca Simülasyon (Windows dışı)")
+            self._admin_badge.setText("Linux · yalnızca görüntüleme")
             self._admin_badge.setStyleSheet(
                 f"background-color: #2b1d0e; color: {WARNING}; border: 1px solid {WARNING}; "
                 f"border-radius: 4px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
@@ -674,6 +681,10 @@ class MainWindow(QMainWindow):
         vi = self._backend.volume_info
         if vi.is_simulated:
             return True
+        if vi.is_read_only:
+            QMessageBox.information(self, "Yalnızca Görüntüleme", f"{action}: yapılamaz.\n\n{READ_ONLY_REASON}")
+            self._log(f"Engellendi (yalnızca görüntüleme): {action}")
+            return False
         if self._readonly_btn.isChecked():
             QMessageBox.information(
                 self,
@@ -716,6 +727,8 @@ class MainWindow(QMainWindow):
     def _make_backend(self, summary: DriveSummary) -> DiskBackend:
         if summary.is_simulated:
             return SimulatedHddBackend(summary.drive_letter)
+        if summary.is_linux:
+            return LinuxReadOnlyBackend(summary.drive_letter)
         return WindowsNtfsBackend(summary.drive_letter)
 
     # ------------------------------------------------------------------ job state
@@ -789,10 +802,13 @@ class MainWindow(QMainWindow):
         job = self._active_job
         has_vol = self._backend is not None and self._backend.volume_info is not None
         ready = has_vol and self._scan_complete and not busy and not self._close_pending
+        vi = self._backend.volume_info if self._backend is not None else None
+        read_only = vi is not None and vi.is_read_only
+        writable = ready and not read_only
 
         self._drive_combo.setEnabled(not busy)
         self._scan_btn.setEnabled(not busy and not self._close_pending)
-        self._defrag_btn.setEnabled(ready)
+        self._defrag_btn.setEnabled(writable)
         self._preview_btn.setEnabled(ready)
         self._defrag_mode_combo.setEnabled(not busy)
         self._cols_combo.setEnabled(not busy)
@@ -802,13 +818,13 @@ class MainWindow(QMainWindow):
             self._set_pause_state(False)
         # Guide the user: "Diski Tara" is the primary action until a scan completed
         self._set_primary(self._scan_btn, not self._scan_complete)
-        self._set_primary(self._defrag_btn, self._scan_complete)
+        self._set_primary(self._defrag_btn, self._scan_complete and not read_only)
         self._stop_btn.setEnabled(job in ("scan", "defrag", "sliding", "place", "preview"))
         self._watch_btn.setEnabled(ready or self._watch_btn.isChecked())
-        self._recycle_btn.setEnabled(ready)
+        self._recycle_btn.setEnabled(writable)
         self._elevate_btn.setEnabled(not busy)
-        self._bottom_tabs.set_actions_enabled(ready)
-        self._map_widget.set_drop_enabled(ready)
+        self._bottom_tabs.set_actions_enabled(writable)
+        self._map_widget.set_drop_enabled(writable)
 
     def _confirm_disk_write(self, description: str, bulk: bool) -> bool:
         """Ask before writing to a real disk: always on SSDs, and for bulk jobs on HDDs."""
@@ -890,16 +906,16 @@ class MainWindow(QMainWindow):
         if not isinstance(summary, DriveSummary):
             return
 
-        if not summary.is_simulated and not summary.is_ntfs:
+        if not summary.is_supported:
             QMessageBox.warning(
                 self,
                 "Desteklenmeyen Dosya Sistemi",
-                f"{summary.drive_letter} sürücüsü {summary.filesystem} biçimli. "
-                "ClusterMap yalnızca NTFS sürücüleri tarayabilir.",
+                f"{summary.drive_letter} sürücüsü taranamıyor ({summary.unsupported_reason or summary.filesystem}). "
+                "ClusterMap Windows'ta NTFS, Linux'ta tek aygıtlı ext4, XFS ve btrfs sürücüleri tarayabilir.",
             )
             return
 
-        if not summary.is_simulated and not win32_api.is_admin():
+        if not summary.is_simulated and not summary.is_linux and not win32_api.is_admin():
             QMessageBox.warning(
                 self,
                 "Yönetici Yetkisi Gerekli",
@@ -992,6 +1008,18 @@ class MainWindow(QMainWindow):
             f"Tarama tamamlandı: {len(self._backend.files)} dosya, {frag_count} parçalı, "
             f"{len(self._backend.problematic_files)} sorunlu."
         )
+        if isinstance(self._backend, LinuxReadOnlyBackend):
+            lb = self._backend
+            self._log(
+                f"Yalnızca görüntüleme: haritada okunabilen dosyalar var. Haritanın kapsamadığı kullanılan "
+                f"alan (meta veri, okunamayan dosyalar) ~{format_bytes(lb.unmapped_used_bytes)}; boş görünür."
+            )
+            if vinfo.filesystem == "btrfs":
+                self._log(
+                    f"btrfs: paylaşılan bloklar (anlık görüntü/reflink) {format_bytes(lb.shared_bytes)} · "
+                    f"sıkıştırılmış dosya {lb.compressed_files:,} (boyutları haritada yaklaşık) · "
+                    f"atlanan bağlı olmayan iç subvolume/anlık görüntü {len(lb.skipped_subvolumes):,}"
+                )
         slog = get_session_logger()
         slog.log_scan_summary(vinfo, self._backend.files, self._backend.problematic_files)
         slog.log_layout_summary("POST_SCAN", self._backend.files, vinfo.total_clusters)
