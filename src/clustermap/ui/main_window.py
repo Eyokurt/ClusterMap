@@ -129,6 +129,19 @@ class MainWindow(QMainWindow):
         self._scan_btn.clicked.connect(self.start_scan)
         tb.addWidget(self._scan_btn)
 
+        self._readonly_btn = QPushButton("Salt Okunur: Açık")
+        self._readonly_btn.setObjectName("ReadOnlyButton")
+        self._readonly_btn.setCheckable(True)
+        self._readonly_btn.setChecked(True)
+        self._readonly_btn.setIcon(make_icon("shield", TEXT_PRIMARY, 14))
+        self._readonly_btn.setToolTip(
+            "Açıkken gerçek sürücülerde yalnızca tarama ve görüntüleme yapılır: optimize, "
+            "sürükle-bırak yerleştirme, paketleme ve çöp temizleme engellenir.\n"
+            "Simülasyon sürücüsü bu ayardan etkilenmez."
+        )
+        self._readonly_btn.toggled.connect(self._on_readonly_toggled)
+        tb.addWidget(self._readonly_btn)
+
         tb.addSeparator()
 
         self._defrag_mode_combo = QComboBox()
@@ -334,15 +347,31 @@ class MainWindow(QMainWindow):
         except Exception:
             real_drives = []
 
+        model = self._drive_combo.model()
         for d in real_drives:
-            kind = "SSD" if d.is_ssd else "HDD"
             text = (
-                f"{d.drive_letter} {d.label} ({d.filesystem} · {kind} · "
+                f"{d.drive_letter} {d.label} ({d.filesystem} · {d.kind_label} · "
                 f"{format_bytes(d.free_bytes)} boş / {format_bytes(d.total_bytes)})"
             )
+            if not d.is_ntfs:
+                text += " — NTFS değil, desteklenmiyor"
             self._drive_combo.addItem(text, d)
+            if not d.is_ntfs:
+                model.item(self._drive_combo.count() - 1).setEnabled(False)
+
+        if not win32_api.IS_WINDOWS:
+            self._drive_combo.addItem("Gerçek diskler yalnızca Windows'ta desteklenir", None)
+            model.item(self._drive_combo.count() - 1).setEnabled(False)
 
     def _update_admin_badge(self) -> None:
+        if not win32_api.IS_WINDOWS:
+            self._admin_badge.setText("Yalnızca Simülasyon (Windows dışı)")
+            self._admin_badge.setStyleSheet(
+                f"background-color: #2b1d0e; color: {WARNING}; border: 1px solid {WARNING}; "
+                f"border-radius: 4px; padding: 3px 8px; font-size: 11px; font-weight: 600;"
+            )
+            self._elevate_action.setVisible(False)
+            return
         admin = win32_api.is_admin()
         if admin:
             self._admin_badge.setText("Yönetici Yetkisi: Aktif")
@@ -377,6 +406,65 @@ class MainWindow(QMainWindow):
         self._bottom_tabs.append_log(f"[{ts}] {msg}")
         get_session_logger().info("UI", msg)
 
+    def _on_readonly_toggled(self, enabled: bool) -> None:
+        self._readonly_btn.setText("Salt Okunur: Açık" if enabled else "Salt Okunur: Kapalı")
+        if enabled:
+            self._log("Salt okunur mod açıldı: gerçek sürücülerde değişiklik yapılmayacak.")
+        else:
+            self._log("Salt okunur mod kapatıldı: gerçek sürücülerde her taşıma öncesi onay istenecek.")
+
+    def _write_allowed(self, action: str, confirm: bool = True) -> bool:
+        """Gate every operation that changes the disk.
+
+        Simulated volumes are always allowed. On a real volume the read-only
+        switch must be off, and (unless `confirm` is False because the caller
+        asks its own question) the user confirms the action, with an explicit
+        warning when the disk is an SSD or its type could not be determined.
+        """
+        if self._backend is None or self._backend.volume_info is None:
+            return False
+        vi = self._backend.volume_info
+        if vi.is_simulated:
+            return True
+        if self._readonly_btn.isChecked():
+            QMessageBox.information(
+                self,
+                "Salt Okunur Mod",
+                f"{action} diske yazma gerektirir ve salt okunur mod açık.\n\n"
+                "Değişiklik yapmak için araç çubuğundaki 'Salt Okunur' düğmesini kapatın.",
+            )
+            self._log(f"Engellendi (salt okunur): {action}")
+            return False
+        if not confirm:
+            return True
+
+        lines = [f"{vi.drive_letter} sürücüsünde şu işlem yapılacak: {action}.", ""]
+        if vi.is_ssd is True:
+            lines += [
+                "UYARI: Bu sürücü bir SSD. SSD'lerde dosya konumu okuma hızını etkilemez; "
+                "birleştirme ve yerleştirme hız kazandırmaz, yalnızca gereksiz yazma "
+                "yaparak diskin ömrünü tüketir.",
+                "",
+            ]
+        elif vi.is_ssd is None:
+            lines += [
+                "UYARI: Bu sürücünün türü (SSD/HDD) belirlenemedi (USB kutusu veya RAID "
+                "sürücüsü olabilir). SSD ise bu işlem fayda sağlamaz, yalnızca yazma yükü getirir.",
+                "",
+            ]
+        lines.append("Dosyalar Windows'un FSCTL_MOVE_FILE çağrısıyla taşınır. Devam edilsin mi?")
+        reply = QMessageBox.warning(
+            self,
+            "Diske Yazma Onayı",
+            "\n".join(lines),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            self._log(f"İptal edildi: {action}")
+            return False
+        return True
+
     def _make_backend(self, summary: DriveSummary) -> DiskBackend:
         if summary.is_simulated:
             return SimulatedHddBackend(summary.drive_letter)
@@ -390,6 +478,15 @@ class MainWindow(QMainWindow):
 
         summary = self._drive_combo.currentData()
         if not isinstance(summary, DriveSummary):
+            return
+
+        if not summary.is_simulated and not summary.is_ntfs:
+            QMessageBox.warning(
+                self,
+                "Desteklenmeyen Dosya Sistemi",
+                f"{summary.drive_letter} sürücüsü {summary.filesystem} biçimli. "
+                "ClusterMap yalnızca NTFS sürücüleri tarayabilir.",
+            )
             return
 
         if not summary.is_simulated and not win32_api.is_admin():
@@ -559,6 +656,8 @@ class MainWindow(QMainWindow):
             return
 
         label = str(payload.get("label", "Seçim"))
+        if not self._write_allowed(f"'{label}' ({len(files)} dosya) satır {row}, sütun {col} konumuna taşınacak"):
+            return
         mode = self._selected_move_mode()
 
         self._status_lbl.setText(f"Yerleştiriliyor: {label} -> Satır {row}, Sütun {col}...")
@@ -632,6 +731,13 @@ class MainWindow(QMainWindow):
         if self._backend is None or self._backend.volume_info is None:
             return
         if self._defrag_worker and self._defrag_worker.isRunning():
+            return
+        what = (
+            f"{len(target_files)} seçili dosya birleştirilecek"
+            if target_files is not None
+            else f"Optimizasyon ({self._defrag_mode_combo.currentText()})"
+        )
+        if not self._write_allowed(what):
             return
         if self._preview_worker and self._preview_worker.isRunning():
             self._preview_worker.cancel()
@@ -1027,6 +1133,8 @@ class MainWindow(QMainWindow):
             return
         if self._defrag_worker and self._defrag_worker.isRunning():
             return
+        if not self._write_allowed(f"{label} bitişik olarak paketlenecek"):
+            return
         self._exit_preview_view(clear_cache=True)
 
         self._scan_btn.setEnabled(False)
@@ -1071,6 +1179,8 @@ class MainWindow(QMainWindow):
         if self._backend is None or self._backend.volume_info is None:
             return
         vi = self._backend.volume_info
+        if not self._write_allowed("Geri Dönüşüm Kutusu kalıcı olarak boşaltılacak", confirm=False):
+            return
         rb_files = [f for f in self._backend.files if is_recycle_bin_path(f.path)]
         rb_bytes = sum(f.size_bytes for f in rb_files)
         msg = (

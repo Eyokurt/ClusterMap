@@ -85,6 +85,18 @@ QPushButton:disabled {{
     border-color: #1c2430;
 }}
 
+QPushButton:checked {{
+    background-color: #0e2920;
+    color: {SUCCESS};
+    border-color: {SUCCESS};
+}}
+
+QPushButton#ReadOnlyButton:!checked {{
+    background-color: #2b1d0e;
+    color: {WARNING};
+    border-color: {WARNING};
+}}
+
 QPushButton#PrimaryButton {{
     background-color: #0ea5e9;
     color: #061018;

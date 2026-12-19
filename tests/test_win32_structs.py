@@ -3,8 +3,10 @@
 import ctypes
 
 from clustermap import win32_api
+from conftest import windows_only
 
 
+@windows_only
 def test_win32_struct_sizes_and_offsets() -> None:
     assert ctypes.sizeof(win32_api.NTFS_VOLUME_DATA_BUFFER) == 96
     assert ctypes.sizeof(win32_api.RETRIEVAL_POINTERS_HEADER) == 16
@@ -18,6 +20,7 @@ def test_describe_win32_error_turkish() -> None:
     assert "kilitli" in detail.lower() or "açık" in detail.lower()
 
 
+@windows_only
 def test_list_real_drives_readonly() -> None:
     drives = win32_api.list_real_drives()
     assert isinstance(drives, list)
