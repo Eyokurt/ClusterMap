@@ -107,7 +107,7 @@ class SimulatedHddBackend(DiskBackend):
         self._problematic: list[ProblematicFile] = []
         self._volume_info: VolumeInfo | None = None
         self._rng = random.Random(seed)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # scan() reports progress, which re-reads the bitmap
         self._enforce_mft_zone: bool = False
 
     @property
