@@ -15,6 +15,15 @@ Instead of treating defragmentation as an opaque black box, ClusterMap projects 
 - **Live Bitmap Watcher**: Polls the NTFS volume bitmap to highlight external cluster allocations and frees in real time (for example, while Windows Defrag runs).
 - **Safe Simulation Mode**: Includes a deterministic `SIM:` HDD backend for testing and exploration without Administrator privileges or modifying real disks.
 
+## Keyboard Shortcuts
+
+| Key | Action |
+| --- | --- |
+| `F5` | Scan the selected drive |
+| `Esc` | Safely stop the running job (finishes the current move first) |
+| `Ctrl+F` | Jump to the file filter |
+| Mouse wheel / right-drag | Zoom / pan the cluster map |
+
 ## Technical Safety
 
 ClusterMap **never performs raw disk sector writes**. All volume queries and file relocations use official Windows NTFS `DeviceIoControl` FSCTLs via `kernel32.dll`:

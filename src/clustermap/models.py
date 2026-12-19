@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
+from operator import attrgetter
 from enum import Enum
 from pathlib import PureWindowsPath
 
@@ -339,47 +341,56 @@ def extract_vcn_slice_lcns(
     return segs
 
 
+_EXTENT_VCN = attrgetter("vcn")
+
+
 def apply_slice_move_to_extents(
     extents: list[Extent], start_vcn: int, cluster_count: int, target_lcn: int
 ) -> list[Extent]:
-    """Update extents after moving VCN slice [start_vcn, start_vcn + cluster_count) to target_lcn."""
+    """Update extents after moving VCN slice [start_vcn, start_vcn + cluster_count) to target_lcn.
+
+    Extents are values (never changed in place), so the untouched ones are shared with the
+    input: only the extents the slice cuts are rebuilt, and coalescing happens at the two
+    seams. Rebuilding every extent made moving a big file slice by slice quadratic.
+    """
     if cluster_count <= 0:
         return list(extents)
     end_vcn = start_vcn + cluster_count
-    updated: list[Extent] = []
-    for ext in extents:
+    exts = sorted(extents, key=_EXTENT_VCN)  # VCN order already: a linear C-level pass
+    i = bisect_right(exts, start_vcn, key=_EXTENT_VCN) - 1
+    if i < 0 or exts[i].vcn + exts[i].length <= start_vcn:
+        i += 1
+    j = bisect_left(exts, end_vcn, key=_EXTENT_VCN)
+
+    mid: list[Extent] = []
+    right: Extent | None = None
+    for ext in exts[i:j]:
         ext_end = ext.vcn + ext.length
-        if ext_end <= start_vcn or ext.vcn >= end_vcn:
-            updated.append(Extent(ext.vcn, ext.lcn, ext.length))
-            continue
         if ext.vcn < start_vcn:
-            left_len = start_vcn - ext.vcn
-            updated.append(Extent(ext.vcn, ext.lcn, left_len))
+            mid.append(Extent(ext.vcn, ext.lcn, start_vcn - ext.vcn))
         if ext_end > end_vcn:
-            right_len = ext_end - end_vcn
             right_lcn = ext.lcn + (end_vcn - ext.vcn) if ext.lcn >= 0 else ext.lcn
-            updated.append(Extent(end_vcn, right_lcn, right_len))
+            right = Extent(end_vcn, right_lcn, ext_end - end_vcn)
+    mid.append(Extent(start_vcn, target_lcn, cluster_count))
+    if right is not None:
+        mid.append(right)
 
-    updated.append(Extent(start_vcn, target_lcn, cluster_count))
-    updated.sort(key=lambda e: e.vcn)
-
+    lo = max(0, i - 1)
+    window = exts[lo:i] + mid + exts[j : j + 1]
     coalesced: list[Extent] = []
-    for ext in updated:
+    for ext in window:
+        last = coalesced[-1] if coalesced else None
         if (
-            coalesced
-            and coalesced[-1].vcn + coalesced[-1].length == ext.vcn
-            and coalesced[-1].lcn >= 0
+            last is not None
+            and last.vcn + last.length == ext.vcn
+            and last.lcn >= 0
             and ext.lcn >= 0
-            and coalesced[-1].lcn + coalesced[-1].length == ext.lcn
+            and last.lcn + last.length == ext.lcn
         ):
-            coalesced[-1] = Extent(
-                coalesced[-1].vcn,
-                coalesced[-1].lcn,
-                coalesced[-1].length + ext.length,
-            )
+            coalesced[-1] = Extent(last.vcn, last.lcn, last.length + ext.length)
         else:
             coalesced.append(ext)
-    return coalesced
+    return exts[:lo] + coalesced + exts[j + 1 :]
 
 
 def get_overlapping_vcn_slices(
@@ -588,6 +599,9 @@ class DefragProgress:
     moved_file: FileEntry | None = None
     old_extents: list[Extent] | None = None
     phase_label: str = ""
+    # Coalesced moves since the previous emitted snapshot: (file, old_extents, new_extents).
+    # new_extents is copied at move time, so a file moved twice is replayed step by step.
+    moved_batch: list[tuple[FileEntry, list[Extent], list[Extent]]] | None = None
 
 
 @dataclass(slots=True)

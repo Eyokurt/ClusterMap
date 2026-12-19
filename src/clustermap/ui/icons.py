@@ -22,21 +22,37 @@ _SVGS: dict[str, str] = {
     "move": '<polyline points="5 9 2 12 5 15"/><polyline points="9 5 12 2 15 5"/><polyline points="15 19 12 22 9 19"/><polyline points="19 9 22 12 19 15"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="12" y1="2" x2="12" y2="22"/>',
     "trash": '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>',
     "preview": '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+    "search": '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+    "maximize": '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
+    "merge": '<path d="M6 3v6a6 6 0 0 0 6 6h6"/><polyline points="15 12 18 15 15 18"/><line x1="6" y1="21" x2="6" y2="15"/>',
+    "folder": '<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>',
+    "outer": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v3"/>',
+    "check": '<polyline points="20 6 9 17 4 12"/>',
 }
 
 
-def make_icon(name: str, color: str = "#e6edf5", size: int = 16) -> QIcon:
-    """Render a crisp monochromatic SVG icon as a QIcon."""
-    body = _SVGS.get(name, _SVGS["disk"])
+def _render(body: str, color: str, size: int, scale: int) -> QPixmap:
+    px = size * scale
     svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{px}" height="{px}" '
         f'viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="2" '
         f'stroke-linecap="round" stroke-linejoin="round">{body}</svg>'
     )
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
-    pixmap = QPixmap(size, size)
+    pixmap = QPixmap(px, px)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     renderer.render(painter)
     painter.end()
-    return QIcon(pixmap)
+    pixmap.setDevicePixelRatio(scale)
+    return pixmap
+
+
+def make_icon(name: str, color: str = "#e6edf5", size: int = 16, disabled_color: str = "#5f6d80") -> QIcon:
+    """Render a crisp monochromatic SVG icon (sharp on HiDPI, muted when disabled)."""
+    body = _SVGS.get(name, _SVGS["disk"])
+    icon = QIcon()
+    for scale in (1, 2):
+        icon.addPixmap(_render(body, color, size, scale), QIcon.Mode.Normal)
+        icon.addPixmap(_render(body, disabled_color, size, scale), QIcon.Mode.Disabled)
+    return icon

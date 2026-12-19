@@ -175,6 +175,42 @@ shell32.SHEmptyRecycleBinW.argtypes = [
 ]
 shell32.SHEmptyRecycleBinW.restype = ctypes.c_long
 
+shell32.ShellExecuteW.argtypes = [
+    wintypes.HWND,
+    wintypes.LPCWSTR,
+    wintypes.LPCWSTR,
+    wintypes.LPCWSTR,
+    wintypes.LPCWSTR,
+    ctypes.c_int,
+]
+shell32.ShellExecuteW.restype = ctypes.c_void_p
+
+_MAX_DWORD = 0xFFFFFFFF
+_EXTENDED_PREFIX = "\\\\?\\"
+
+
+def to_win32_path(path: str) -> str:
+    r"""Return an extended-length path (\\?\X:\...) so files beyond MAX_PATH can be opened."""
+    if not path:
+        return path
+    p = path.replace("/", "\\")
+    if p.startswith(_EXTENDED_PREFIX) or p.startswith("\\\\.\\"):
+        return p
+    if p.startswith("\\\\"):
+        return f"{_EXTENDED_PREFIX}UNC\\{p[2:]}"
+    if len(p) >= 3 and p[1] == ":" and p[2] == "\\":
+        return f"{_EXTENDED_PREFIX}{p}"
+    return p
+
+
+def strip_extended_prefix(path: str) -> str:
+    r"""Inverse of to_win32_path for display/storage (\\?\D:\x -> D:\x)."""
+    if path.startswith(f"{_EXTENDED_PREFIX}UNC\\"):
+        return "\\\\" + path[len(_EXTENDED_PREFIX) + 4 :]
+    if path.startswith(_EXTENDED_PREFIX):
+        return path[len(_EXTENDED_PREFIX) :]
+    return path
+
 
 _WIN32_ERROR_TR: dict[int, tuple[str, str]] = {
     2: ("DOSYA_BULUNAMADI", "Dosya artık mevcut değil veya taşınmış/silinmiş."),
@@ -210,6 +246,16 @@ def is_admin() -> bool:
         return bool(shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+def relaunch_elevated(executable: str, params: str, cwd: str | None = None) -> bool:
+    """Start `executable params` through the UAC 'runas' verb; True if the process was launched.
+
+    Uses ShellExecuteW directly so paths with spaces or quotes need no shell escaping.
+    Returns False when the user declines the UAC prompt or the launch fails.
+    """
+    result = shell32.ShellExecuteW(None, "runas", executable, params, cwd, 1)  # SW_SHOWNORMAL
+    return int(result or 0) > 32
 
 
 def empty_recycle_bin(drive_letter: str) -> tuple[bool, int]:
@@ -411,17 +457,24 @@ def read_volume_bytes(vol_handle: int, byte_offset: int, size: int) -> bytes:
 
     if total_read == size:
         return bytes(buf)
-    return bytes(buf[:total_read])
+    return ctypes.string_at(base_addr, total_read)
 
 
-def get_volume_bitmap(vol_handle: int, total_clusters_hint: int) -> tuple[int, int, bytes]:
-    """Query FSCTL_GET_VOLUME_BITMAP and return (start_lcn, bitmap_size_bits, raw_bytes)."""
-    inp = STARTING_LCN_INPUT_BUFFER(StartingLcn=0)
-    byte_len = max(1024, (total_clusters_hint // 8) + 256)
-    buf_size = 16 + byte_len
+_BITMAP_HEADER_BYTES = 16
+
+
+def _query_volume_bitmap_chunk(
+    vol_handle: int, starting_lcn: int, payload_bytes: int
+) -> tuple[bool, int, int, bytes]:
+    """One FSCTL_GET_VOLUME_BITMAP call: (complete, start_lcn, bits_from_start, payload_bytes).
+
+    NTFS rounds `starting_lcn` down to a multiple of 8; the returned start_lcn reflects that.
+    `complete` is False when the buffer was too small (ERROR_MORE_DATA).
+    """
+    inp = STARTING_LCN_INPUT_BUFFER(StartingLcn=starting_lcn)
+    buf_size = _BITMAP_HEADER_BYTES + max(8, payload_bytes)
     out_buf = (ctypes.c_ubyte * buf_size)()
     returned = wintypes.DWORD(0)
-
     ok = kernel32.DeviceIoControl(
         wintypes.HANDLE(vol_handle),
         FSCTL_GET_VOLUME_BITMAP,
@@ -437,20 +490,81 @@ def get_volume_bitmap(vol_handle: int, total_clusters_hint: int) -> tuple[int, i
         code_str, detail = describe_win32_error(err)
         raise OSError(err, f"Volume bitmap okunamadı ({code_str}): {detail}")
 
-    raw_header = bytes(out_buf[:16])
-    start_lcn, bitmap_size = struct.unpack("<qq", raw_header)
-    payload_len = min(len(out_buf) - 16, (bitmap_size + 7) // 8)
-    bitmap_bytes = bytes(out_buf[16 : 16 + payload_len])
-    return (start_lcn, bitmap_size, bitmap_bytes)
+    written = returned.value if returned.value >= _BITMAP_HEADER_BYTES else buf_size
+    start_lcn, bitmap_size = struct.unpack_from("<qq", out_buf, 0)
+    payload_len = min(written - _BITMAP_HEADER_BYTES, (max(0, bitmap_size) + 7) // 8)
+    payload = ctypes.string_at(ctypes.addressof(out_buf) + _BITMAP_HEADER_BYTES, max(0, payload_len))
+    return (bool(ok), int(start_lcn), int(bitmap_size), payload)
 
 
-def get_file_extents(file_path: str) -> tuple[list[Extent], int | None]:
-    """Query FSCTL_GET_RETRIEVAL_POINTERS for a file's physical cluster extents.
+def get_volume_bitmap(vol_handle: int, total_clusters_hint: int) -> tuple[int, int, bytes]:
+    """Query FSCTL_GET_VOLUME_BITMAP and return (start_lcn, bitmap_size_bits, raw_bytes).
 
-    Returns (extents, win32_error_or_none).
+    Keeps querying from the next LCN while NTFS reports ERROR_MORE_DATA, so a too-small
+    hint (e.g. a volume that grew) never yields a silently truncated bitmap.
+    """
+    byte_len = max(1024, (total_clusters_hint // 8) + 256)
+    chunks: list[bytes] = []
+    first_start: int | None = None
+    total_bits = 0
+    next_lcn = 0
+    while True:
+        complete, start_lcn, size_bits, payload = _query_volume_bitmap_chunk(
+            vol_handle, next_lcn, byte_len
+        )
+        if first_start is None:
+            first_start = start_lcn
+            total_bits = size_bits
+        skip = max(0, (next_lcn - start_lcn) // 8)
+        payload = payload[skip:]
+        if payload:
+            chunks.append(payload)
+        got_bits = sum(len(c) for c in chunks) * 8
+        if complete or not payload or got_bits >= total_bits:
+            break
+        next_lcn = first_start + got_bits
+    data = b"".join(chunks)
+    max_len = (max(0, total_bits) + 7) // 8
+    return (first_start or 0, total_bits, data[:max_len])
+
+
+def is_cluster_range_allocated(vol_handle: int, start_lcn: int, length: int) -> bool | None:
+    """Return True if any cluster in [start_lcn, start_lcn + length) is in use on disk.
+
+    Returns False when the whole range is free and None if the bitmap could not be read.
+    Only the requested range is fetched (a few KB), so this is cheap enough to call after
+    every failed FSCTL_MOVE_FILE.
+    """
+    if length <= 0 or start_lcn < 0:
+        return False
+    aligned = start_lcn & ~7
+    need_bits = (start_lcn - aligned) + length
+    try:
+        _, got_start, _, payload = _query_volume_bitmap_chunk(
+            vol_handle, aligned, (need_bits + 7) // 8 + 8
+        )
+    except OSError:
+        return None
+    offset = start_lcn - got_start
+    if offset < 0:
+        return None
+    avail_bits = len(payload) * 8 - offset
+    if avail_bits <= 0:
+        return None
+    check_len = min(length, avail_bits)
+    bits = int.from_bytes(payload, "little") >> offset
+    return (bits & ((1 << check_len) - 1)) != 0
+
+
+def open_file_for_defrag(file_path: str) -> tuple[int | None, int]:
+    """Open a file for FSCTL_GET_RETRIEVAL_POINTERS and FSCTL_MOVE_FILE (attributes only).
+
+    Both need the same access, so a caller moving a file in several chunks opens it once and
+    passes the handle on. Returns (handle, 0) or (None, win32_error). Close with
+    close_file_handle.
     """
     handle = kernel32.CreateFileW(
-        file_path,
+        to_win32_path(file_path),
         FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         None,
@@ -459,56 +573,78 @@ def get_file_extents(file_path: str) -> tuple[list[Extent], int | None]:
         None,
     )
     if handle == INVALID_HANDLE_VALUE or handle is None:
-        return ([], ctypes.get_last_error())
+        return (None, ctypes.get_last_error())
+    return (handle, 0)
 
-    extents: list[Extent] = []
-    try:
-        vcn = 0
-        buf_size = 4096
-        out_buf = (ctypes.c_ubyte * buf_size)()
-        while True:
-            inp = STARTING_VCN_INPUT_BUFFER(StartingVcn=vcn)
-            returned = wintypes.DWORD(0)
-            ok = kernel32.DeviceIoControl(
-                handle,
-                FSCTL_GET_RETRIEVAL_POINTERS,
-                ctypes.byref(inp),
-                ctypes.sizeof(inp),
-                out_buf,
-                buf_size,
-                ctypes.byref(returned),
-                None,
-            )
-            err = ctypes.get_last_error()
-            if not ok and err != ERROR_MORE_DATA:
-                # Error 38 (HANDLE_EOF) means empty/resident small file in MFT
-                if err == 38:
-                    return ([], None)
-                return (extents, err)
 
-            raw = bytes(out_buf[: returned.value])
-            if len(raw) < 16:
-                break
-            extent_count, _padding, starting_vcn = struct.unpack("<IIq", raw[:16])
-            cur_vcn = starting_vcn
-            offset = 16
-            for _ in range(extent_count):
-                if offset + 16 > len(raw):
-                    break
-                next_vcn, lcn = struct.unpack("<qq", raw[offset : offset + 16])
-                offset += 16
-                length = next_vcn - cur_vcn
-                if lcn >= 0 and length > 0:
-                    extents.append(Extent(vcn=cur_vcn, lcn=lcn, length=length))
-                cur_vcn = next_vcn
-
-            if ok or extent_count == 0:
-                break
-            vcn = cur_vcn
-
-        return (extents, None)
-    finally:
+def close_file_handle(handle: int | None) -> None:
+    if handle is not None:
         kernel32.CloseHandle(handle)
+
+
+def get_file_extents(file_path: str, file_handle: int | None = None) -> tuple[list[Extent], int | None]:
+    """Query FSCTL_GET_RETRIEVAL_POINTERS for a file's physical cluster extents.
+
+    file_handle: an open handle from open_file_for_defrag to reuse (left open); without it the
+    file is opened and closed here. Returns (extents, win32_error_or_none).
+    """
+    if file_handle is not None:
+        return _query_retrieval_pointers(file_handle)
+    handle, err = open_file_for_defrag(file_path)
+    if handle is None:
+        return ([], err)
+    try:
+        return _query_retrieval_pointers(handle)
+    finally:
+        close_file_handle(handle)
+
+
+def _query_retrieval_pointers(handle: int) -> tuple[list[Extent], int | None]:
+    extents: list[Extent] = []
+    vcn = 0
+    buf_size = 4096
+    out_buf = (ctypes.c_ubyte * buf_size)()
+    while True:
+        inp = STARTING_VCN_INPUT_BUFFER(StartingVcn=vcn)
+        returned = wintypes.DWORD(0)
+        ok = kernel32.DeviceIoControl(
+            handle,
+            FSCTL_GET_RETRIEVAL_POINTERS,
+            ctypes.byref(inp),
+            ctypes.sizeof(inp),
+            out_buf,
+            buf_size,
+            ctypes.byref(returned),
+            None,
+        )
+        err = ctypes.get_last_error()
+        if not ok and err != ERROR_MORE_DATA:
+            # Error 38 (HANDLE_EOF) means empty/resident small file in MFT
+            if err == 38:
+                return ([], None)
+            return (extents, err)
+
+        raw = bytes(out_buf[: returned.value])
+        if len(raw) < 16:
+            break
+        extent_count, _padding, starting_vcn = struct.unpack("<IIq", raw[:16])
+        cur_vcn = starting_vcn
+        offset = 16
+        for _ in range(extent_count):
+            if offset + 16 > len(raw):
+                break
+            next_vcn, lcn = struct.unpack("<qq", raw[offset : offset + 16])
+            offset += 16
+            length = next_vcn - cur_vcn
+            if lcn >= 0 and length > 0:
+                extents.append(Extent(vcn=cur_vcn, lcn=lcn, length=length))
+            cur_vcn = next_vcn
+
+        if ok or extent_count == 0:
+            break
+        vcn = cur_vcn
+
+    return (extents, None)
 
 
 def move_file_extents(
@@ -517,22 +653,21 @@ def move_file_extents(
     starting_vcn: int,
     target_lcn: int,
     cluster_count: int,
+    file_handle: int | None = None,
 ) -> tuple[bool, int]:
     """Move file clusters via official NTFS FSCTL_MOVE_FILE.
 
-    Returns (success, win32_error_code).
+    file_handle: an open handle from open_file_for_defrag to reuse (left open); without it the
+    file is opened and closed here. Returns (success, win32_error_code).
     """
-    file_handle = kernel32.CreateFileW(
-        file_path,
-        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        None,
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS,
-        None,
-    )
-    if file_handle == INVALID_HANDLE_VALUE or file_handle is None:
-        return (False, ctypes.get_last_error())
+    if cluster_count <= 0 or cluster_count > _MAX_DWORD:
+        # MOVE_FILE_DATA.ClusterCount is a DWORD: never let ctypes silently truncate it
+        return (False, 87)
+    own_handle = file_handle is None
+    if own_handle:
+        file_handle, err = open_file_for_defrag(file_path)
+        if file_handle is None:
+            return (False, err)
 
     try:
         move_data = MOVE_FILE_DATA(
@@ -556,14 +691,15 @@ def move_file_extents(
             return (False, ctypes.get_last_error())
         return (True, 0)
     finally:
-        kernel32.CloseHandle(file_handle)
+        if own_handle:
+            close_file_handle(file_handle)
 
 
 def measure_file_read_speed_mb_s(file_path: str, max_bytes: int = 16 * 1024 * 1024) -> float | None:
     """Measure unbuffered sequential read speed (MB/s) bypassing OS page cache."""
     chunk_size = 512 * 1024  # 512 KB (multiple of 4KB/512B sector size)
     handle = kernel32.CreateFileW(
-        file_path,
+        to_win32_path(file_path),
         GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         None,

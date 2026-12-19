@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
+from PySide6.QtCore import QMimeData, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QDrag
 from PySide6.QtWidgets import (
     QFrame,
@@ -28,8 +28,7 @@ from clustermap.models import (
 from clustermap.ui.icons import make_icon
 from clustermap.ui.theme import (
     ACCENT,
-    BG_ELEVATED,
-    BORDER_SUBTLE,
+    BG_BASE,
     MONO_FONT,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
@@ -110,8 +109,8 @@ class GroupLegendPanel(QFrame):
         self._last_free_bytes: int = 0
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(6)
+        root.setContentsMargins(12, 10, 12, 12)
+        root.setSpacing(8)
 
         header = QHBoxLayout()
         icon_lbl = QLabel()
@@ -123,39 +122,31 @@ class GroupLegendPanel(QFrame):
         header.addStretch()
         root.addLayout(header)
 
-        # Compact segmented toggle: Üst Klasörler | Dosya Türleri
-        toggle_row = QHBoxLayout()
-        toggle_row.setSpacing(4)
+        # Segmented toggle: Üst Klasörler | Dosya Türleri
+        segment = QFrame()
+        segment.setObjectName("SegmentGroup")
+        toggle_row = QHBoxLayout(segment)
+        toggle_row.setContentsMargins(2, 2, 2, 2)
+        toggle_row.setSpacing(2)
         self._btn_folders = QPushButton("Üst Klasörler")
         self._btn_folders.setCheckable(True)
         self._btn_folders.setChecked(True)
         self._btn_types = QPushButton("Dosya Türleri")
         self._btn_types.setCheckable(True)
-        toggle_style = (
-            f"QPushButton {{ background-color: {BG_ELEVATED}; color: {TEXT_SECONDARY}; "
-            f"border: 1px solid {BORDER_SUBTLE}; border-radius: 4px; padding: 3px 8px; font-size: 11px; }}"
-            f"QPushButton:checked {{ background-color: #1b364d; color: {TEXT_PRIMARY}; "
-            f"border: 1px solid {ACCENT}; font-weight: 600; }}"
-        )
-        self._btn_folders.setStyleSheet(toggle_style)
-        self._btn_types.setStyleSheet(toggle_style)
+        for btn in (self._btn_folders, self._btn_types):
+            btn.setObjectName("SegmentButton")
+            toggle_row.addWidget(btn, 1)
         self._btn_folders.clicked.connect(lambda: self.set_view_mode("folders"))
         self._btn_types.clicked.connect(lambda: self.set_view_mode("types"))
-        toggle_row.addWidget(self._btn_folders, 1)
-        toggle_row.addWidget(self._btn_types, 1)
-        root.addLayout(toggle_row)
+        root.addWidget(segment)
 
-        hint = QLabel("Tıklayarak vurgula veya klasörü tutup haritada istediğin satıra bırak.")
+        hint = QLabel("Tıkla: haritada vurgula · Sürükle: istediğin satıra bırak")
         hint.setWordWrap(True)
         hint.setObjectName("MutedLabel")
         root.addWidget(hint)
 
         self._list = _DraggableGroupList()
-        self._list.setStyleSheet(
-            f"QListWidget {{ background-color: {BG_ELEVATED}; border: 1px solid {BORDER_SUBTLE}; border-radius: 4px; }}"
-            f"QListWidget::item {{ padding: 4px 6px; border-bottom: 1px solid #1e2633; }}"
-            f"QListWidget::item:selected {{ background-color: #1b364d; }}"
-        )
+        self._list.setMinimumHeight(150)
         self._list.itemClicked.connect(self._on_item_clicked)
         root.addWidget(self._list, 1)
 
@@ -166,7 +157,7 @@ class GroupLegendPanel(QFrame):
         self._btn_folders.setChecked(mode == "folders")
         self._btn_types.setChecked(mode == "types")
         self._title_lbl.setText(
-            "Üst Klasörler (TreeSize)" if mode == "folders" else "Dosya Grupları (Haritaya Sürükle)"
+            "Üst Klasörler (TreeSize)" if mode == "folders" else "Dosya Grupları"
         )
         self._focused_group = None
         self._focused_folder = None
@@ -227,13 +218,14 @@ class GroupLegendPanel(QFrame):
             bar.setTextVisible(False)
             bar.setFixedHeight(3)
             bar.setStyleSheet(
-                "QProgressBar { background-color: #0c0f14; border: none; border-radius: 1px; }"
+                f"QProgressBar {{ background-color: {BG_BASE}; border: none; border-radius: 1px; "
+                "min-height: 3px; max-height: 3px; }"
                 f"QProgressBar::chunk {{ background-color: {st.hex_color}; border-radius: 1px; }}"
             )
             outer.addWidget(bar)
 
             list_item = QListWidgetItem()
-            list_item.setSizeHint(row_widget.sizeHint())
+            list_item.setSizeHint(QSize(0, 36))
             list_item.setToolTip(
                 f"{st.display_name}\n"
                 f"Boyut: {format_bytes(st.total_bytes)} (%{st.share_percent:.1f})\n"
@@ -268,7 +260,7 @@ class GroupLegendPanel(QFrame):
         f_layout.addStretch()
         f_layout.addWidget(stats_lbl)
         free_item = QListWidgetItem()
-        free_item.setSizeHint(free_row.sizeHint())
+        free_item.setSizeHint(QSize(0, 28))
         free_item.setData(Qt.ItemDataRole.UserRole, "__free__")
         free_item.setData(Qt.ItemDataRole.UserRole + 1, [])
         free_item.setData(Qt.ItemDataRole.UserRole + 2, free_meta.label_tr)
@@ -313,7 +305,7 @@ class GroupLegendPanel(QFrame):
             row_layout.addWidget(stats_lbl)
 
             list_item = QListWidgetItem()
-            list_item.setSizeHint(row_widget.sizeHint())
+            list_item.setSizeHint(QSize(0, 28))
             list_item.setData(Qt.ItemDataRole.UserRole, grp.value)
             list_item.setData(Qt.ItemDataRole.UserRole + 1, movable_ids)
             list_item.setData(Qt.ItemDataRole.UserRole + 2, meta.label_tr)

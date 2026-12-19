@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from clustermap.models import Extent, FileEntry, PlacementSpeedEstimate
+from clustermap.models import FileEntry, PlacementSpeedEstimate
 
 _RPM_PROFILES: dict[int, tuple[float, float, float, float]] = {
     # rpm: (outer_mb_s, inner_mb_s, avg_seek_s, rot_latency_s)
@@ -120,6 +120,35 @@ class HddSpeedModel:
         avg_zone = weighted_zone_sum / total_bytes
         return (effective_mb_s, total_read_s, total_fragments, avg_zone)
 
+    def estimate_contiguous_read_speed(
+        self,
+        cluster_counts: list[int],
+        start_lcn: int,
+        total_clusters: int,
+        bytes_per_cluster: int,
+    ) -> tuple[float, float, int, float]:
+        """Same result as estimate_files_read_speed() for files laid out back to back from
+        start_lcn, without building throw-away FileEntry objects (cheap enough for drag-move)."""
+        if not cluster_counts or total_clusters <= 0 or bytes_per_cluster <= 0:
+            return (0.0, 0.0, 0, 0.0)
+        _, _, avg_seek_s, rot_s = self._profile()
+        total_bytes = 0
+        total_read_s = avg_seek_s * 0.5 + rot_s  # initial head seek; contiguous => no more seeks
+        weighted_zone_sum = 0.0
+        lcn = start_lcn
+        for cl in cluster_counts:
+            ext_bytes = cl * bytes_per_cluster
+            zone_pct = max(0.0, min(1.0, (lcn + (cl * 0.5)) / total_clusters))
+            speed = self.raw_mb_s_at_zone(zone_pct)
+            total_read_s += (ext_bytes / (1024 * 1024)) / max(1.0, speed)
+            total_bytes += ext_bytes
+            weighted_zone_sum += zone_pct * ext_bytes
+            lcn += cl
+        if total_bytes <= 0 or total_read_s <= 0:
+            return (0.0, 0.0, len(cluster_counts), 0.0)
+        total_mb = total_bytes / (1024 * 1024)
+        return (total_mb / total_read_s, total_read_s, len(cluster_counts), weighted_zone_sum / total_bytes)
+
     def estimate_placement(
         self,
         label: str,
@@ -132,39 +161,24 @@ class HddSpeedModel:
         prev_files_snapshot: list[FileEntry] | None = None,
         is_preview: bool = False,
         measured_mb_s: float | None = None,
+        baseline: tuple[float, float, int, float] | None = None,
     ) -> PlacementSpeedEstimate:
-        """Compute full before/after read-speed comparison for placing files at target_lcn."""
-        baseline_files = prev_files_snapshot if prev_files_snapshot is not None else files
-        prev_mb_s, prev_sec, prev_frags, prev_zone = self.estimate_files_read_speed(
-            baseline_files, total_clusters, bytes_per_cluster
-        )
+        """Compute full before/after read-speed comparison for placing files at target_lcn.
 
-        # Build hypothetical contiguous placement starting at target_lcn
-        total_clusters_needed = sum(max(1, f.cluster_count) for f in files)
+        `baseline` (a cached estimate_files_read_speed() result for the current layout) skips
+        recomputing the "before" side, e.g. on every mouse move of a drag.
+        """
+        if baseline is None:
+            baseline_files = prev_files_snapshot if prev_files_snapshot is not None else files
+            baseline = self.estimate_files_read_speed(baseline_files, total_clusters, bytes_per_cluster)
+        prev_mb_s, prev_sec, prev_frags, prev_zone = baseline
+
+        # Hypothetical contiguous placement starting at target_lcn
+        counts = [max(1, f.cluster_count) for f in files]
         total_bytes = sum(f.size_bytes for f in files)
-        virtual_files: list[FileEntry] = []
-        cursor = max(0, min(target_lcn, max(0, total_clusters - total_clusters_needed)))
-
-        for f in files:
-            cl = max(1, f.cluster_count)
-            virtual_files.append(
-                FileEntry(
-                    file_id=f.file_id,
-                    path=f.path,
-                    name=f.name,
-                    size_bytes=f.size_bytes,
-                    cluster_count=cl,
-                    extents=[Extent(vcn=0, lcn=cursor, length=cl)],
-                    group=f.group,
-                    is_locked=f.is_locked,
-                    is_system=f.is_system,
-                    lock_reason=f.lock_reason,
-                )
-            )
-            cursor += cl
-
-        new_mb_s, new_sec, new_frags, new_zone = self.estimate_files_read_speed(
-            virtual_files, total_clusters, bytes_per_cluster
+        cursor = max(0, min(target_lcn, max(0, total_clusters - sum(counts))))
+        new_mb_s, new_sec, new_frags, new_zone = self.estimate_contiguous_read_speed(
+            counts, cursor, total_clusters, bytes_per_cluster
         )
 
         delta_pct = 0.0

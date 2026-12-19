@@ -203,8 +203,35 @@ class DiskMapGrid:
                         self.cell_folder_idx[c] = f_idx
                         self.cell_file_id[c] = f.file_id
 
-    def update_moved_file(self, file_entry: FileEntry, old_extents: list[Extent]) -> None:
-        """Incrementally update only the cells touched by a single moved file (< 0.1 ms)."""
+    def _adjust_occupancy(self, extents: list[Extent], sign: float) -> None:
+        """Add/subtract the exact per-cell cluster coverage of `extents` to cell_occupancy."""
+        cpc = max(1, self.clusters_per_cell)
+        n_cells = self.total_cells
+        for ext in extents:
+            if ext.length <= 0 or ext.lcn < 0:
+                continue
+            ext_end = ext.lcn + ext.length
+            c_start = self.lcn_to_cell(ext.lcn)
+            c_end = self.lcn_to_cell(ext_end - 1)
+            for c in range(c_start, min(c_end, n_cells - 1) + 1):
+                cell_s = c * cpc
+                ov = min(ext_end, cell_s + cpc) - max(ext.lcn, cell_s)
+                if ov > 0:
+                    self.cell_occupancy[c] += sign * (ov / cpc)
+
+    def update_moved_file(
+        self,
+        file_entry: FileEntry,
+        old_extents: list[Extent],
+        new_extents: list[Extent] | None = None,
+    ) -> None:
+        """Incrementally update only the cells touched by a single moved file (< 0.1 ms).
+
+        `new_extents` is the layout right after this move; when moves are replayed in batches the
+        file may already have moved again, so file_entry.extents is only the default.
+        """
+        new_exts = new_extents if new_extents is not None else file_entry.extents
+        fid = file_entry.file_id
         group_list = list(FileGroup)
         group_to_idx = {g: i for i, g in enumerate(group_list)}
         cpc = max(1, self.clusters_per_cell)
@@ -219,13 +246,13 @@ class DiskMapGrid:
                 touched.add(c)
                 lst = self.cell_to_files.get(c)
                 if lst:
-                    new_lst = [item for item in lst if item.file_id != file_entry.file_id]
+                    new_lst = [item for item in lst if item.file_id != fid]
                     if new_lst:
                         self.cell_to_files[c] = new_lst
                     else:
                         self.cell_to_files.pop(c, None)
 
-        for ext in file_entry.extents:
+        for ext in new_exts:
             if ext.length <= 0 or ext.lcn < 0:
                 continue
             c_start = self.lcn_to_cell(ext.lcn)
@@ -233,16 +260,20 @@ class DiskMapGrid:
             for c in range(c_start, c_end + 1):
                 touched.add(c)
                 lst = self.cell_to_files.setdefault(c, [])
-                if all(item.file_id != file_entry.file_id for item in lst):
+                if all(item.file_id != fid for item in lst):
                     lst.append(file_entry)
 
+        # Exact coverage delta instead of forcing touched cells to 0 % / 100 %
+        self._adjust_occupancy(old_extents, -1.0)
+        self._adjust_occupancy(new_exts, 1.0)
+
         for c in touched:
+            self.cell_occupancy[c] = min(1.0, max(0.0, float(self.cell_occupancy[c])))
             lst = self.cell_to_files.get(c)
             if not lst:
                 self.cell_group[c] = 0
                 self.cell_folder_idx[c] = 0
                 self.cell_file_id[c] = -1
-                self.cell_occupancy[c] = 0.0
             else:
                 cell_lcn_s = c * cpc
                 cell_lcn_e = cell_lcn_s + cpc
@@ -253,7 +284,7 @@ class DiskMapGrid:
                     eff = item.effective_map_group
                     hard = 1 if eff in (FileGroup.LOCKED_UNMOVABLE, FileGroup.SYSTEM_MFT) else 0
                     ov = 0
-                    for ext in item.extents:
+                    for ext in (new_exts if item.file_id == fid else item.extents):
                         if ext.lcn < cell_lcn_e and (ext.lcn + ext.length) > cell_lcn_s:
                             ov += min(ext.lcn + ext.length, cell_lcn_e) - max(ext.lcn, cell_lcn_s)
                     if (hard, ov) >= (best_hard, best_weight):
@@ -263,8 +294,6 @@ class DiskMapGrid:
                 self.cell_group[c] = group_to_idx[best_f.effective_map_group]
                 self.cell_folder_idx[c] = self.folder_key_to_idx.get(self._file_folder_key(best_f), 0)
                 self.cell_file_id[c] = best_f.file_id
-                if self.cell_occupancy[c] < 0.5:
-                    self.cell_occupancy[c] = 1.0
 
     def files_at_row_col(self, row: int, col: int) -> list[FileEntry]:
         cell = max(0, min(self.total_cells - 1, row * self.cols + col))

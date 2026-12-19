@@ -32,10 +32,26 @@ from clustermap.models import (
 )
 from clustermap.speed_model import HddSpeedModel
 from clustermap.ui.group_legend_panel import MIME_SELECTION
-from clustermap.ui.theme import ACCENT, BG_BASE, BG_ELEVATED, BORDER_SUBTLE, MONO_FONT, SUCCESS, TEXT_SECONDARY, format_bytes
+from clustermap.ui.icons import make_icon
+from clustermap.ui.theme import (
+    ACCENT,
+    BG_BASE,
+    BG_PANEL,
+    BORDER_SUBTLE,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    format_bytes,
+)
 
-LEFT_RULER_W = 54
+LEFT_RULER_W = 64
 TOP_RULER_H = 22
+
+_DEFAULT_EMPTY_TITLE = "Henüz bir disk taranmadı"
+_DEFAULT_EMPTY_HINT = (
+    "Üstten bir sürücü seçip 'Diski Tara'ya (F5) basın. Yönetici yetkisi olmadan "
+    "'SIM: Simülasyon HDD' ile her özelliği güvenle deneyebilirsiniz."
+)
 
 
 class DiskMapWidget(QWidget):
@@ -50,7 +66,7 @@ class DiskMapWidget(QWidget):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
-        self.setMinimumSize(460, 320)
+        self.setMinimumSize(420, 240)
 
         self._grid: DiskMapGrid | None = None
         self._volume_info: VolumeInfo | None = None
@@ -95,10 +111,20 @@ class DiskMapWidget(QWidget):
         self._ghost_lcn: int = 0
         self._ghost_clusters: int = 0
         self._ghost_estimate: PlacementSpeedEstimate | None = None
+        self._ghost_baseline: tuple[float, float, int, float] | None = None
+        self._ghost_cell: tuple[int, int] | None = None
+
+        # Hovered cell outline (row, col) and the empty-state texts
+        self._hover_cell: tuple[int, int] | None = None
+        self._empty_title = _DEFAULT_EMPTY_TITLE
+        self._empty_hint = _DEFAULT_EMPTY_HINT
+        self._empty_icon = make_icon("disk", TEXT_MUTED, 40)
 
         # Optimization preview mode (read-only)
         self._preview_mode: bool = False
         self._preview_banner_text: str = ""
+        # Drops/drag starts are refused while another job is running or the scan is incomplete
+        self._drop_enabled: bool = True
 
     def set_speed_model(self, model: HddSpeedModel) -> None:
         self._speed_model = model
@@ -113,6 +139,33 @@ class DiskMapWidget(QWidget):
         self._volume_info = volume_info
         self._file_by_id = {f.file_id: f for f in files}
         self.rebuild_image()
+
+    def set_empty_message(self, title: str | None = None, hint: str | None = None) -> None:
+        """Texts shown while there is no map (default: the "scan a drive" invitation)."""
+        self._empty_title = title or _DEFAULT_EMPTY_TITLE
+        self._empty_hint = _DEFAULT_EMPTY_HINT if hint is None else hint
+        self.update()
+
+    def clear_grid(self) -> None:
+        """Forget the current map (new scan started): no stale cells, files or overlays."""
+        self._grid = None
+        self._volume_info = None
+        self._file_by_id = {}
+        self._selected_files = []
+        self._hover_cell = None
+        self._empty_title = _DEFAULT_EMPTY_TITLE
+        self._empty_hint = _DEFAULT_EMPTY_HINT
+        self._watcher_added.clear()
+        self._watcher_freed.clear()
+        self._drag_candidate_file = None
+        self._clear_ghost()
+        self.set_active_transfer(None, None)
+        self.rebuild_image()
+
+    def set_drop_enabled(self, enabled: bool) -> None:
+        self._drop_enabled = enabled
+        if not enabled:
+            self._drag_candidate_file = None
 
     def set_color_mode(self, mode: str) -> None:
         if mode in ("folders", "types"):
@@ -210,6 +263,9 @@ class DiskMapWidget(QWidget):
         self.zoom_changed.emit(self._zoom)
         self.update()
 
+    def zoom_by(self, factor: float) -> None:
+        self.set_zoom(self._zoom * factor)
+
     def reset_view(self) -> None:
         self._zoom = 1.0
         self._pan = QPointF(0.0, 0.0)
@@ -285,12 +341,7 @@ class DiskMapWidget(QWidget):
 
         cr = self._canvas_rect()
         if self._grid is None or self._image is None:
-            painter.setPen(QColor(TEXT_SECONDARY))
-            painter.drawText(
-                cr,
-                Qt.AlignmentFlag.AlignCenter,
-                "Disk sektör haritasını görmek için yukarıdan bir sürücü seçip 'Diski Tara'ya basın.",
-            )
+            self._draw_empty_state(painter)
             return
 
         ir = self._target_image_rect()
@@ -319,6 +370,14 @@ class DiskMapWidget(QWidget):
         if self._selected_files:
             self._draw_selection_overlay(painter, ir)
 
+        # Hovered cell outline (skipped while dragging: the ghost span shows the target)
+        if self._hover_cell is not None and self._ghost_payload is None:
+            hr, hc = self._hover_cell
+            if hr < self._grid.rows and hc < self._grid.cols:
+                painter.setPen(QPen(QColor(255, 255, 255, 150), 1))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(self._cell_rect(hr, hc, ir).adjusted(0, 0, -1, -1))
+
         # Active defrag / move transfer arc & trails
         if (self._active_src_lcn is not None and self._active_dst_lcn is not None) or self._transfer_trails:
             self._draw_transfer_overlay(painter, cr, ir)
@@ -336,7 +395,42 @@ class DiskMapWidget(QWidget):
             self._draw_preview_banner(painter, cr)
         else:
             painter.setPen(QPen(QColor(BORDER_SUBTLE), 1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(cr)
+
+    def _draw_empty_state(self, painter: QPainter) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        area = QRectF(self.rect()).adjusted(12, 12, -12, -12)
+        painter.setPen(QPen(QColor(BORDER_SUBTLE), 1, Qt.PenStyle.DashLine))
+        painter.setBrush(QColor(BG_PANEL))
+        painter.drawRoundedRect(area, 8, 8)
+
+        block_w = min(area.width() - 40, 460.0)
+        icon_sz = 40
+        cx = area.center().x()
+        top = area.center().y() - 62
+        painter.drawPixmap(int(cx - icon_sz / 2), int(top), self._empty_icon.pixmap(icon_sz, icon_sz))
+
+        font = painter.font()
+        font.setPointSizeF(11.5)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(TEXT_PRIMARY))
+        title_rect = QRectF(cx - block_w / 2, top + icon_sz + 12, block_w, 24)
+        painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, self._empty_title)
+
+        font.setPointSizeF(9.0)
+        font.setBold(False)
+        painter.setFont(font)
+        painter.setPen(QColor(TEXT_SECONDARY))
+        hint_rect = QRectF(cx - block_w / 2, title_rect.bottom() + 6, block_w, 60)
+        painter.drawText(
+            hint_rect,
+            int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop) | int(Qt.TextFlag.TextWordWrap),
+            self._empty_hint,
+        )
+        painter.restore()
 
     def _draw_preview_banner(self, painter: QPainter, cr: QRectF) -> None:
         painter.save()
@@ -359,45 +453,66 @@ class DiskMapWidget(QWidget):
         painter.restore()
 
     def _draw_top_ruler(self, painter: QPainter, cr: QRectF, ir: QRectF) -> None:
+        """Column numbers (the position *within* a row; disk position is on the left ruler)."""
         assert self._grid is not None
-        painter.fillRect(QRectF(cr.left(), 0, cr.width(), TOP_RULER_H), QColor(BG_ELEVATED))
-        painter.setPen(QColor(TEXT_SECONDARY))
+        painter.fillRect(QRectF(cr.left(), 0, cr.width(), TOP_RULER_H), QColor(BG_PANEL))
         font = painter.font()
         font.setFamily("Consolas")
         font.setPointSize(8)
         painter.setFont(font)
 
+        # Corner caption above the left ruler
+        painter.setPen(QColor(TEXT_MUTED))
+        painter.drawText(
+            QRectF(0, 0, LEFT_RULER_W - 4, TOP_RULER_H),
+            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+            "satır · %",
+        )
+
         step = max(8, self._grid.cols // 8)
+        painter.setPen(QColor(TEXT_SECONDARY))
         for col in range(0, self._grid.cols, step):
             x = ir.left() + (col / self._grid.cols) * ir.width()
             if cr.left() - 2 <= x <= cr.right() - 12:
-                pct = int((col / self._grid.cols) * 100)
                 painter.drawLine(QPointF(x, TOP_RULER_H - 5), QPointF(x, TOP_RULER_H))
-                painter.drawText(QPointF(x + 3, TOP_RULER_H - 7), f"{col} (%{pct})")
+                painter.drawText(QPointF(x + 3, TOP_RULER_H - 7), f"{col}")
 
     def _draw_left_ruler(self, painter: QPainter, cr: QRectF, ir: QRectF) -> None:
+        """Row number and disk position (% from the fast outer edge) beside a speed strip."""
         assert self._grid is not None
-        painter.fillRect(QRectF(0, cr.top(), LEFT_RULER_W, cr.height()), QColor(BG_ELEVATED))
+        painter.fillRect(QRectF(0, cr.top(), LEFT_RULER_W, cr.height()), QColor(BG_PANEL))
 
-        # Zone speed strip (Outer fast -> Inner slow)
-        grad = QLinearGradient(0, cr.top(), 0, cr.bottom())
+        # Zone speed strip (Outer fast -> Inner slow), follows zoom/pan of the map
+        strip_top = max(cr.top(), ir.top())
+        strip_bottom = min(cr.bottom(), ir.bottom())
+        grad = QLinearGradient(0, ir.top(), 0, ir.bottom())
         grad.setColorAt(0.0, QColor("#10b981"))
         grad.setColorAt(0.45, QColor("#38bdf8"))
         grad.setColorAt(1.0, QColor("#f97316"))
-        painter.fillRect(QRectF(2, cr.top(), 5, cr.height()), grad)
+        painter.fillRect(QRectF(3, strip_top, 4, max(0.0, strip_bottom - strip_top)), grad)
 
-        painter.setPen(QColor(TEXT_SECONDARY))
         font = painter.font()
         font.setFamily("Consolas")
         font.setPointSize(8)
         painter.setFont(font)
 
-        row_step = max(4, self._grid.rows // 12)
-        for r in range(0, self._grid.rows, row_step):
-            y = ir.top() + (r / self._grid.rows) * ir.height()
+        rows = self._grid.rows
+        # Keep labels at least ~26 px apart whatever the zoom level
+        px_per_row = ir.height() / max(1, rows)
+        row_step = max(1, math.ceil(26.0 / max(0.01, px_per_row)))
+        nice = next((n for n in (1, 2, 4, 5, 8, 10, 16, 20, 25, 32, 50, 64, 100) if n >= row_step), row_step)
+        for r in range(0, rows, nice):
+            y = ir.top() + (r / rows) * ir.height()
             if cr.top() <= y <= cr.bottom() - 8:
+                painter.setPen(QColor(BORDER_SUBTLE))
                 painter.drawLine(QPointF(LEFT_RULER_W - 5, y), QPointF(LEFT_RULER_W, y))
-                painter.drawText(QPointF(10, y + 9), f"S{r}")
+                painter.setPen(QColor(TEXT_SECONDARY))
+                painter.drawText(QPointF(11, y + 10), f"{r}")
+                painter.setPen(QColor(TEXT_MUTED))
+                pct = r / rows * 100.0
+                label = f"%{pct:.0f}"
+                fm = painter.fontMetrics()
+                painter.drawText(QPointF(LEFT_RULER_W - 7 - fm.horizontalAdvance(label), y + 10), label)
 
     def _draw_selection_overlay(self, painter: QPainter, ir: QRectF) -> None:
         assert self._grid is not None
@@ -651,16 +766,19 @@ class DiskMapWidget(QWidget):
                 f"Satır {est.target_row}, Sütun {est.target_col} | "
                 f"{est.zone_name} | Tahmini: {est.estimated_mb_s:.1f} MB/s"
             )
-            pill_w = min(cr.width() - 20, len(hud_text) * 7 + 20)
-            pill_rect = QRectF(cr.left() + 10, cr.top() + 10, pill_w, 26)
-            painter.fillRect(pill_rect, QColor(12, 15, 20, 225))
-            painter.setPen(QPen(QColor(ACCENT), 1))
-            painter.drawRoundedRect(pill_rect, 4, 4)
-            painter.setPen(QColor("#e6edf5"))
             font = painter.font()
             font.setFamily("Consolas")
             font.setPointSize(9)
             painter.setFont(font)
+            pill_w = min(cr.width() - 20, painter.fontMetrics().horizontalAdvance(hud_text) + 24)
+            pill_rect = QRectF(cr.left() + 10, cr.top() + 10, pill_w, 26)
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(QPen(QColor(ACCENT), 1))
+            painter.setBrush(QColor(12, 15, 20, 232))
+            painter.drawRoundedRect(pill_rect, 5, 5)
+            painter.restore()
+            painter.setPen(QColor("#e6edf5"))
             painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, hud_text)
 
     # --- Mouse & Wheel interaction ---
@@ -703,6 +821,7 @@ class DiskMapWidget(QWidget):
         # Initiate internal map drag if user drags a movable file cell
         if (
             not self._preview_mode
+            and self._drop_enabled
             and (event.buttons() & Qt.MouseButton.LeftButton)
             and self._drag_candidate_file is not None
             and (event.pos() - self._drag_start_pos).manhattanLength() >= 10
@@ -717,9 +836,14 @@ class DiskMapWidget(QWidget):
             drag.exec(Qt.DropAction.MoveAction)
             return
 
-        # Hover tooltip
+        # Hover outline + tooltip
         if self._grid is not None and self._volume_info is not None:
             rc = self._pos_to_row_col(event.position())
+            if rc != self._hover_cell:
+                self._hover_cell = rc
+                self.update()
+            if rc is None:
+                QToolTip.hideText()
             if rc is not None:
                 row, col = rc
                 lcn_s, lcn_e = self._grid.row_col_to_lcn_range(row, col)
@@ -744,6 +868,12 @@ class DiskMapWidget(QWidget):
                     )
                 QToolTip.showText(event.globalPosition().toPoint(), tip, self)
 
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hover_cell is not None:
+            self._hover_cell = None
+            self.update()
+        super().leaveEvent(event)
+
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self._panning:
             self._panning = False
@@ -765,7 +895,12 @@ class DiskMapWidget(QWidget):
         return (payload, files)
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if self._preview_mode or self._grid is None or self._volume_info is None:
+        if (
+            self._preview_mode
+            or not self._drop_enabled
+            or self._grid is None
+            or self._volume_info is None
+        ):
             event.ignore()
             return
         parsed = self._parse_mime(event.mimeData())
@@ -776,6 +911,11 @@ class DiskMapWidget(QWidget):
         self._ghost_payload = payload
         self._ghost_files = files
         self._ghost_clusters = sum(max(1, f.cluster_count) for f in files)
+        # The "before" side of the estimate does not depend on the cursor: compute it once
+        self._ghost_baseline = self._speed_model.estimate_files_read_speed(
+            files, self._volume_info.total_clusters, self._volume_info.bytes_per_cluster
+        )
+        self._ghost_cell = None
         event.acceptProposedAction()
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
@@ -787,6 +927,11 @@ class DiskMapWidget(QWidget):
             event.ignore()
             return
         row, col = rc
+        if self._ghost_cell == (row, col):
+            # Same cell as the previous mouse move: nothing to recompute or repaint
+            event.acceptProposedAction()
+            return
+        self._ghost_cell = (row, col)
         lcn_start, _ = self._grid.row_col_to_lcn_range(row, col)
         self._ghost_row = row
         self._ghost_col = col
@@ -801,6 +946,7 @@ class DiskMapWidget(QWidget):
             total_clusters=self._volume_info.total_clusters,
             bytes_per_cluster=self._volume_info.bytes_per_cluster,
             is_preview=True,
+            baseline=self._ghost_baseline,
         )
         self._ghost_estimate = est
         self.drag_preview_changed.emit(est)
@@ -812,7 +958,8 @@ class DiskMapWidget(QWidget):
         self.drag_preview_changed.emit(None)
 
     def dropEvent(self, event) -> None:  # noqa: N802
-        if self._grid is None or self._ghost_payload is None:
+        if self._grid is None or self._ghost_payload is None or not self._drop_enabled:
+            self._clear_ghost()
             event.ignore()
             return
         rc = self._pos_to_row_col(event.position())
@@ -832,4 +979,6 @@ class DiskMapWidget(QWidget):
         self._ghost_files = []
         self._ghost_clusters = 0
         self._ghost_estimate = None
+        self._ghost_baseline = None
+        self._ghost_cell = None
         self.update()

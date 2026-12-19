@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import struct
 import threading
@@ -25,6 +26,13 @@ _ATTR_END = 0xFFFFFFFF
 
 _LOCKED_SYSTEM_NAMES = {"pagefile.sys", "hiberfil.sys", "swapfile.sys"}
 
+# NTFS protects every 512-byte block of a multi-sector record with the Update Sequence Array,
+# independent of the physical sector size (also on 4Kn drives with 4096-byte sectors).
+_USA_STRIDE = 512
+
+_ROOT_DIR_RECORD = 5
+_REF_RECORD_MASK = 0x0000FFFFFFFFFFFF
+
 # Prefer Win32 (1) and Win32&DOS (3) over POSIX (0) and DOS 8.3 (2)
 _NS_PRIORITY = {3: 4, 1: 3, 0: 2, 2: 1}
 
@@ -42,26 +50,36 @@ class ParsedMftRecord:
     lowest_vcn: int
     extents: list[Extent] = field(default_factory=list)
     has_attribute_list: bool = False
-    is_system_attr: bool = False
+    seq_num: int = 0
+    parent_seq: int = 0
+    name_prio: int = -1
 
 
 def apply_usa_fixup(record: bytearray, bytes_per_sector: int = 512) -> bool:
-    """Restore NTFS Update Sequence Array (USA) fixup bytes at each sector end."""
-    if len(record) < 48 or bytes_per_sector < 512:
+    """Verify and restore NTFS Update Sequence Array (USA) fixups at every 512-byte block end.
+
+    `bytes_per_sector` is accepted for API compatibility only: the NTFS fixup stride is always
+    512 bytes. Returns False for malformed records and for torn writes (a block end that does
+    not carry the update sequence number), exactly like NTFS treats them as corrupt.
+    """
+    if len(record) < 48:
         return False
     usa_offset, usa_count = struct.unpack_from("<HH", record, 4)
     if usa_count < 2 or usa_offset < 42:
         return False
     if usa_offset + usa_count * 2 > len(record):
         return False
+    if (usa_count - 1) * _USA_STRIDE > len(record):
+        return False
 
+    usn = bytes(record[usa_offset : usa_offset + 2])
     for i in range(1, usa_count):
-        sector_end = i * bytes_per_sector - 2
-        if sector_end + 2 > len(record):
-            break
+        block_end = i * _USA_STRIDE - 2
+        if bytes(record[block_end : block_end + 2]) != usn:
+            return False
         fixup_pos = usa_offset + i * 2
-        record[sector_end] = record[fixup_pos]
-        record[sector_end + 1] = record[fixup_pos + 1]
+        record[block_end] = record[fixup_pos]
+        record[block_end + 1] = record[fixup_pos + 1]
     return True
 
 
@@ -123,14 +141,15 @@ def parse_mft_record(
         return None
 
     is_dir = bool(flags & 0x0002)
+    seq_num = struct.unpack_from("<H", rec, 16)[0]
     first_attr_off = struct.unpack_from("<H", rec, 20)[0]
     base_ref = struct.unpack_from("<Q", rec, 32)[0]
-    base_record_num = base_ref & 0x0000FFFFFFFFFFFF
+    base_record_num = base_ref & _REF_RECORD_MASK
 
     best_name = ""
     best_ns_prio = -1
-    best_parent = 5
-    is_sys_attr = False
+    best_parent = _ROOT_DIR_RECORD
+    best_parent_seq = 0
     has_attr_list = False
     data_extents: list[Extent] = []
     lowest_vcn = 0
@@ -157,23 +176,16 @@ def parse_mft_record(
             val_start = pos + val_off
             if val_len >= 66 and val_start + 66 <= pos + attr_len:
                 parent_ref = struct.unpack_from("<Q", rec, val_start)[0]
-                parent_rec = parent_ref & 0x0000FFFFFFFFFFFF
-                dos_flags = struct.unpack_from("<I", rec, val_start + 56)[0]
                 fn_len = rec[val_start + 64]
                 fn_ns = rec[val_start + 65]
                 fn_end = val_start + 66 + fn_len * 2
                 if fn_len > 0 and fn_end <= pos + attr_len:
                     prio = _NS_PRIORITY.get(fn_ns, 0)
                     if prio > best_ns_prio:
-                        try:
-                            decoded = bytes(rec[val_start + 66 : fn_end]).decode("utf-16le", errors="replace")
-                            best_name = decoded
-                            best_ns_prio = prio
-                            best_parent = parent_rec
-                            if dos_flags & 0x0004:  # FILE_ATTRIBUTE_SYSTEM
-                                is_sys_attr = True
-                        except Exception:
-                            pass
+                        best_name = bytes(rec[val_start + 66 : fn_end]).decode("utf-16le", errors="replace")
+                        best_ns_prio = prio
+                        best_parent = parent_ref & _REF_RECORD_MASK
+                        best_parent_seq = (parent_ref >> 48) & 0xFFFF
 
         elif attr_type == _ATTR_DATA and name_len == 0:
             if non_resident == 1 and pos + 56 <= pos + attr_len:
@@ -207,7 +219,9 @@ def parse_mft_record(
         lowest_vcn=lowest_vcn,
         extents=data_extents,
         has_attribute_list=has_attr_list,
-        is_system_attr=is_sys_attr,
+        seq_num=seq_num,
+        parent_seq=best_parent_seq,
+        name_prio=best_ns_prio,
     )
 
 
@@ -243,9 +257,15 @@ def read_mft_volume(
 
     # Step B: Stream $MFT sequentially in 4 MB cluster-aligned chunks
     chunk_clusters = max(1, (4 * 1024 * 1024) // bytes_per_cluster)
-    dir_map: dict[int, tuple[int, str]] = {5: (5, drive_letter)}
+    # dir record -> (parent record, name, parent sequence number, name priority)
+    dir_map: dict[int, tuple[int, str, int, int]] = {}
+    # dir record -> its own sequence number (used to reject stale/orphaned parent references)
+    dir_seq: dict[int, int] = {}
+    nameless_dirs: set[int] = set()
     base_files: dict[int, ParsedMftRecord] = {}
     ext_runs_by_base: dict[int, list[tuple[int, list[Extent], int]]] = {}
+    # base record -> best $FILE_NAME found in one of its extension records
+    ext_names: dict[int, tuple[int, str, int, int]] = {}
 
     bytes_processed = 0
     rec_num = 0
@@ -277,15 +297,35 @@ def read_mft_volume(
                 parsed = parse_mft_record(buf[off : off + record_size], rec_num, bytes_per_sector)
                 if parsed is not None:
                     if parsed.base_record_num == 0:
-                        if parsed.is_dir and parsed.name and rec_num != 5:
-                            dir_map[rec_num] = (parsed.parent_record_num, parsed.name)
-                        elif not parsed.is_dir and parsed.name:
+                        if parsed.is_dir:
+                            dir_seq[rec_num] = parsed.seq_num
+                            if rec_num != _ROOT_DIR_RECORD:
+                                if parsed.name:
+                                    dir_map[rec_num] = (
+                                        parsed.parent_record_num,
+                                        parsed.name,
+                                        parsed.parent_seq,
+                                        parsed.name_prio,
+                                    )
+                                else:
+                                    nameless_dirs.add(rec_num)
+                        else:
                             base_files[rec_num] = parsed
                     else:
+                        base_num = parsed.base_record_num
                         if parsed.extents or parsed.size_bytes > 0:
-                            ext_runs_by_base.setdefault(parsed.base_record_num, []).append(
+                            ext_runs_by_base.setdefault(base_num, []).append(
                                 (parsed.lowest_vcn, parsed.extents, parsed.size_bytes)
                             )
+                        if parsed.name:
+                            prev = ext_names.get(base_num)
+                            if prev is None or parsed.name_prio > prev[3]:
+                                ext_names[base_num] = (
+                                    parsed.parent_record_num,
+                                    parsed.name,
+                                    parsed.parent_seq,
+                                    parsed.name_prio,
+                                )
                 off += record_size
                 rec_num += 1
                 bytes_processed += record_size
@@ -305,21 +345,43 @@ def read_mft_volume(
                     None,
                 )
 
-    # Step C: Merge extension record $DATA runs onto base records
+    # Step C1: Take $FILE_NAME from extension records when the base record has none (or a worse one)
+    for base_num, (p_rec, name, p_seq, prio) in ext_names.items():
+        base_rec = base_files.get(base_num)
+        if base_rec is not None:
+            if prio > base_rec.name_prio:
+                base_rec.name = name
+                base_rec.parent_record_num = p_rec
+                base_rec.parent_seq = p_seq
+                base_rec.name_prio = prio
+            continue
+        if base_num == _ROOT_DIR_RECORD:
+            continue
+        if base_num in nameless_dirs or (base_num in dir_map and prio > dir_map[base_num][3]):
+            dir_map[base_num] = (p_rec, name, p_seq, prio)
+
+    # Step C2: Merge extension record $DATA runs onto base records
     for base_num, extra_list in ext_runs_by_base.items():
         base_rec = base_files.get(base_num)
         if base_rec is None:
             continue
         extra_list.sort(key=lambda item: item[0])
-        for low_vcn, exts, sz in extra_list:
+        for _low_vcn, exts, sz in extra_list:
             if exts:
                 base_rec.extents.extend(exts)
             if base_rec.size_bytes == 0 and sz > 0:
                 base_rec.size_bytes = sz
         base_rec.extents.sort(key=lambda e: e.vcn)
 
+    def parent_ref_valid(parent_rec: int, parent_seq: int) -> bool:
+        """A parent reference is stale if the parent's MFT record was freed and reused."""
+        if parent_seq == 0:
+            return True  # sequence check not possible for this reference
+        known = dir_seq.get(parent_rec)
+        return known is None or known == 0 or known == parent_seq
+
     # Step D: Memoized directory path resolution
-    resolved_dirs: dict[int, str | None] = {5: f"{drive_letter}\\"}
+    resolved_dirs: dict[int, str | None] = {_ROOT_DIR_RECORD: f"{drive_letter}\\"}
 
     def resolve_dir(dir_rec: int) -> str | None:
         if dir_rec in resolved_dirs:
@@ -328,13 +390,20 @@ def read_mft_volume(
         visited: set[int] = set()
         cur = dir_rec
         while cur not in resolved_dirs:
-            if cur in visited or len(chain) > 128 or cur not in dir_map:
+            entry = dir_map.get(cur)
+            if (
+                cur in visited
+                or len(chain) > 128
+                or entry is None
+                or not parent_ref_valid(entry[0], entry[2])
+            ):
                 for node in chain:
                     resolved_dirs[node] = None
+                resolved_dirs[cur] = None
                 return None
             visited.add(cur)
             chain.append(cur)
-            cur = dir_map[cur][0]
+            cur = entry[0]
 
         base_path = resolved_dirs[cur]
         if base_path is None:
@@ -344,29 +413,80 @@ def read_mft_volume(
 
         acc = base_path.rstrip("\\")
         for node in reversed(chain):
-            _, d_name = dir_map[node]
-            acc = f"{acc}\\{d_name}"
+            acc = f"{acc}\\{dir_map[node][1]}"
             resolved_dirs[node] = acc
         return acc
 
-    # Step E: Build FileEntry & ProblematicFile lists
-    files: list[FileEntry] = []
-    problematic: list[ProblematicFile] = []
-    next_id = 1
-
+    # Step E1: Resolve full paths. Orphans with stale parent references are skipped: their
+    # clusters stay "allocated but unmapped" and are therefore treated as immovable obstacles.
+    pending: list[tuple[int, ParsedMftRecord, str]] = []
+    fallback_idx: list[int] = []
     for r_num, parsed in base_files.items():
+        if not parsed.name:
+            continue
         if r_num < 16:
             full_path = f"{drive_letter}\\{parsed.name}"
         else:
+            if not parent_ref_valid(parsed.parent_record_num, parsed.parent_seq):
+                continue
             parent_path = resolve_dir(parsed.parent_record_num)
             if parent_path is None:
                 continue
             full_path = f"{parent_path.rstrip('\\')}\\{parsed.name}"
+        if not parsed.extents and parsed.has_attribute_list and r_num >= 16:
+            fallback_idx.append(len(pending))
+        pending.append((r_num, parsed, full_path))
 
+    # Step E2: Rare multi-record $ATTRIBUTE_LIST files whose runs live outside the scanned
+    # records are queried via FSCTL_GET_RETRIEVAL_POINTERS in parallel (never serially).
+    fallback_set = set(fallback_idx)
+    fallback_results: dict[int, tuple[list[Extent], int | None]] = {}
+    if fallback_idx and not (cancel_event and cancel_event.is_set()):
+        if progress_cb:
+            progress_cb(
+                bytes_processed,
+                total_mft_bytes,
+                f"Çok kayıtlı dosyalar sorgulanıyor ({len(fallback_idx):,})...",
+                None,
+                None,
+            )
+        pool = ThreadPoolExecutor(max_workers=8)
+        try:
+            paths = [pending[i][2] for i in fallback_idx]
+            for i, res in zip(fallback_idx, pool.map(win32_api.get_file_extents, paths)):
+                fallback_results[i] = res
+                if cancel_event and cancel_event.is_set():
+                    break
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    # Step E3: Build FileEntry & ProblematicFile lists
+    files: list[FileEntry] = []
+    problematic: list[ProblematicFile] = []
+    next_id = 1
+
+    for idx, (r_num, parsed, full_path) in enumerate(pending):
         extents = parsed.extents
-        if not extents and parsed.has_attribute_list and r_num >= 16:
-            # Rare multi-record $ATTRIBUTE_LIST fallback
-            extents, _ = win32_api.get_file_extents(full_path)
+        if idx in fallback_set:
+            if idx not in fallback_results:
+                continue  # cancelled before this file could be queried
+            extents, q_err = fallback_results[idx]
+            if q_err is not None:
+                code_str, detail = win32_api.describe_win32_error(q_err)
+                problematic.append(
+                    ProblematicFile(
+                        path=full_path,
+                        size_bytes=parsed.size_bytes,
+                        fragments=0,
+                        win32_error=q_err,
+                        reason_code=code_str,
+                        reason_detail=(
+                            "Çok kayıtlı ($ATTRIBUTE_LIST) dosyanın küme haritası okunamadı: "
+                            f"{detail}"
+                        ),
+                    )
+                )
+                continue
 
         cl_count = sum(e.length for e in extents)
         if cl_count == 0:

@@ -30,6 +30,12 @@ from clustermap.speed_model import HddSpeedModel
 
 ScanProgressCallback = Callable[[int, int, str, VolumeInfo | None, bytes | None], None]
 
+# Win32 errors that mean "the file is in use / not accessible" (a real lock), as opposed to
+# errors such as ERROR_FILE_NOT_FOUND where the file simply vanished during the scan.
+_LOCK_ERRORS = frozenset({5, 32, 33, 1314})
+_ERROR_ACCESS_DENIED = 5
+_ERROR_ALREADY_EXISTS = 183
+
 
 class DiskBackend(ABC):
     """Abstract interface for scanning, inspecting, and relocating disk clusters."""
@@ -107,7 +113,8 @@ class SimulatedHddBackend(DiskBackend):
         self._problematic: list[ProblematicFile] = []
         self._volume_info: VolumeInfo | None = None
         self._rng = random.Random(seed)
-        self._lock = threading.Lock()
+        # Re-entrant: scan() reports progress (incl. get_bitmap_bytes()) while holding the lock
+        self._lock = threading.RLock()
         self._enforce_mft_zone: bool = False
 
     @property
@@ -179,6 +186,34 @@ class SimulatedHddBackend(DiskBackend):
                 lcn_start=target_lcn,
             )
         return None
+
+    def _check_target_allocated(
+        self, file_entry: FileEntry, target_lcn: int, cl: int
+    ) -> ProblematicFile | None:
+        """Reject targets containing any allocated cluster, including the file's own clusters.
+
+        FSCTL_MOVE_FILE requires a completely free destination, so a move that overlaps the
+        file's current location fails on real NTFS as well.
+        """
+        if cl <= 0 or not np.any(self._bitmap[target_lcn : target_lcn + cl]):
+            return None
+        owners = self._owner[target_lcn : target_lcn + cl]
+        own = bool(np.any(owners == file_entry.file_id))
+        code_str, detail = win32_api.describe_win32_error(183)
+        reason = (
+            f"Hedef bölge dosyanın kendi kümeleriyle çakışıyor: {detail}"
+            if own
+            else detail
+        )
+        return ProblematicFile(
+            path=file_entry.path,
+            size_bytes=file_entry.size_bytes,
+            fragments=file_entry.fragment_count,
+            win32_error=183,
+            reason_code=code_str,
+            reason_detail=reason,
+            lcn_start=target_lcn,
+        )
 
     def _find_free_gap(self, length: int, start_hint: int = 0) -> int:
         """Find first contiguous free run of `length` clusters starting at `start_hint`."""
@@ -449,24 +484,10 @@ class SimulatedHddBackend(DiskBackend):
                     ),
                 )
 
-            # Check collision against other files, unmapped bitmap clusters, or MFT zone
-            target_owners = self._owner[target_lcn : target_lcn + cl]
-            blocking = target_owners[(target_owners != -1) & (target_owners != file_entry.file_id)]
-            if len(blocking) > 0:
-                code_str, detail = win32_api.describe_win32_error(183)
-                return (
-                    False,
-                    ProblematicFile(
-                        path=file_entry.path,
-                        size_bytes=file_entry.size_bytes,
-                        fragments=file_entry.fragment_count,
-                        win32_error=183,
-                        reason_code=code_str,
-                        reason_detail=detail,
-                        lcn_start=target_lcn,
-                    ),
-                )
+            # Same order as DryRunBackend: MFT zone, unmapped clusters, then any allocated cluster
             obs_err = self._check_target_obstacles(file_entry, target_lcn, cl)
+            if obs_err is None:
+                obs_err = self._check_target_allocated(file_entry, target_lcn, cl)
             if obs_err is not None:
                 return (False, obs_err)
 
@@ -529,53 +550,15 @@ class SimulatedHddBackend(DiskBackend):
                 )
 
             old_segs = extract_vcn_slice_lcns(file_entry.extents, start_vcn, cluster_count)
-            old_set_ranges = old_segs
 
-            # Check collision against other files, unmapped bitmap clusters, MFT zone, and self
-            target_owners = self._owner[target_lcn : target_lcn + cluster_count]
-            other_blocking = target_owners[(target_owners != -1) & (target_owners != file_entry.file_id)]
-            if len(other_blocking) > 0:
-                code_str, detail = win32_api.describe_win32_error(183)
-                return (
-                    False,
-                    ProblematicFile(
-                        path=file_entry.path,
-                        size_bytes=file_entry.size_bytes,
-                        fragments=file_entry.fragment_count,
-                        win32_error=183,
-                        reason_code=code_str,
-                        reason_detail=detail,
-                        lcn_start=target_lcn,
-                    ),
-                )
+            # NTFS only moves into free clusters: the slice's own clusters count as allocated too
             obs_err = self._check_target_obstacles(file_entry, target_lcn, cluster_count)
+            if obs_err is None:
+                obs_err = self._check_target_allocated(file_entry, target_lcn, cluster_count)
             if obs_err is not None:
                 return (False, obs_err)
 
-            # Check if target overlaps any cluster of THIS file outside the slice being moved
-            if np.any(target_owners == file_entry.file_id):
-                # Temporarily check by masking out old_segs
-                for olcn, olen in old_set_ranges:
-                    self._owner[olcn : olcn + olen] = -1
-                self_overlap = np.any(self._owner[target_lcn : target_lcn + cluster_count] == file_entry.file_id)
-                for olcn, olen in old_set_ranges:
-                    self._owner[olcn : olcn + olen] = file_entry.file_id
-                if self_overlap:
-                    code_str, detail = win32_api.describe_win32_error(183)
-                    return (
-                        False,
-                        ProblematicFile(
-                            path=file_entry.path,
-                            size_bytes=file_entry.size_bytes,
-                            fragments=file_entry.fragment_count,
-                            win32_error=183,
-                            reason_code=code_str,
-                            reason_detail="Hedef bölge dosyanın kendi başka bir dilimiyle çakışıyor.",
-                            lcn_start=target_lcn,
-                        ),
-                    )
-
-            for olcn, olen in old_set_ranges:
+            for olcn, olen in old_segs:
                 self._bitmap[olcn : olcn + olen] = 0
                 self._owner[olcn : olcn + olen] = -1
 
@@ -652,6 +635,7 @@ class WindowsNtfsBackend(DiskBackend):
         self._files: list[FileEntry] = []
         self._problematic: list[ProblematicFile] = []
         self._bytes_moved_since_breath: int = 0
+        self._closed = False
 
     @property
     def volume_info(self) -> VolumeInfo | None:
@@ -665,17 +649,25 @@ class WindowsNtfsBackend(DiskBackend):
     def problematic_files(self) -> list[ProblematicFile]:
         return self._problematic
 
+    def _raise_if_closed(self) -> None:
+        if self._closed:
+            # ERROR_INVALID_HANDLE: never silently reopen the volume after close()
+            raise OSError(6, f"{self._drive_letter} birimi kapatıldı; işlem iptal edildi.")
+
     def _ensure_handle(self) -> int:
+        self._raise_if_closed()
         if self._vol_handle is None:
             self._vol_handle = win32_api.open_volume(self._drive_letter)
         return self._vol_handle
 
     def _ensure_bitmap_handle(self) -> int:
+        self._raise_if_closed()
         if self._bitmap_handle is None:
             self._bitmap_handle = win32_api.open_volume(self._drive_letter)
         return self._bitmap_handle
 
     def close(self) -> None:
+        self._closed = True
         with self._vol_lock:
             win32_api.close_handle(self._vol_handle)
             self._vol_handle = None
@@ -688,9 +680,8 @@ class WindowsNtfsBackend(DiskBackend):
         progress_cb: ScanProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
     ) -> VolumeInfo:
-        self._files.clear()
-        self._problematic.clear()
-
+        # Build into local lists and publish at the end: the old lists stay intact (and
+        # consistent) for anyone still holding them while the scan runs.
         handle = self._ensure_handle()
         ntfs = win32_api.get_ntfs_volume_data(handle)
         total_clusters = ntfs["total_clusters"]
@@ -733,7 +724,7 @@ class WindowsNtfsBackend(DiskBackend):
             if mft_files or (cancel_event and cancel_event.is_set()):
                 self._files = mft_files
                 self._problematic = mft_probs
-                if progress_cb:
+                if progress_cb and not (cancel_event and cancel_event.is_set()):
                     progress_cb(
                         len(mft_files),
                         len(mft_files),
@@ -752,10 +743,27 @@ class WindowsNtfsBackend(DiskBackend):
                     None,
                 )
 
-        # Fallback path: multi-threaded scandir + FSCTL_GET_RETRIEVAL_POINTERS
-        root = f"{self._drive_letter}\\"
+        # Fallback path: multi-threaded scandir + FSCTL_GET_RETRIEVAL_POINTERS.
+        # The extended-length root (\\?\X:\) lets scandir descend past MAX_PATH.
+        files: list[FileEntry] = []
+        problematic: list[ProblematicFile] = []
+        root = win32_api.to_win32_path(f"{self._drive_letter}\\")
         stack = [root]
         pending_files: list[tuple[str, str, int]] = []
+
+        def _record_os_error(path: str, exc: OSError, size_bytes: int = 0) -> None:
+            err_no = getattr(exc, "winerror", None) or 5
+            code_str, detail = win32_api.describe_win32_error(err_no)
+            problematic.append(
+                ProblematicFile(
+                    path=win32_api.strip_extended_prefix(path),
+                    size_bytes=size_bytes,
+                    fragments=0,
+                    win32_error=err_no,
+                    reason_code=code_str,
+                    reason_detail=detail,
+                )
+            )
 
         while stack:
             if cancel_event and cancel_event.is_set():
@@ -772,33 +780,13 @@ class WindowsNtfsBackend(DiskBackend):
                             elif entry.is_file(follow_symlinks=False):
                                 sz = entry.stat(follow_symlinks=False).st_size
                                 if sz > 0:
-                                    pending_files.append((entry.path, entry.name, sz))
+                                    pending_files.append(
+                                        (win32_api.strip_extended_prefix(entry.path), entry.name, sz)
+                                    )
                         except OSError as exc:
-                            err_no = getattr(exc, "winerror", 5) or 5
-                            code_str, detail = win32_api.describe_win32_error(err_no)
-                            self._problematic.append(
-                                ProblematicFile(
-                                    path=entry.path,
-                                    size_bytes=0,
-                                    fragments=0,
-                                    win32_error=err_no,
-                                    reason_code=code_str,
-                                    reason_detail=detail,
-                                )
-                            )
+                            _record_os_error(entry.path, exc)
             except OSError as exc:
-                err_no = getattr(exc, "winerror", 5) or 5
-                code_str, detail = win32_api.describe_win32_error(err_no)
-                self._problematic.append(
-                    ProblematicFile(
-                        path=cur_dir,
-                        size_bytes=0,
-                        fragments=0,
-                        win32_error=err_no,
-                        reason_code=code_str,
-                        reason_detail=detail,
-                    )
-                )
+                _record_os_error(cur_dir, exc)
 
         total_pending = len(pending_files)
         next_id = 1
@@ -809,16 +797,20 @@ class WindowsNtfsBackend(DiskBackend):
             exts, err = win32_api.get_file_extents(fpath)
             return (fpath, fname, sz, exts, err)
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        # Managed manually so a cancel drops queued queries instead of waiting for all of them
+        pool = ThreadPoolExecutor(max_workers=8)
+        try:
             for fpath, fname, size_bytes, extents, err in pool.map(_query_one, pending_files, chunksize=64):
                 if cancel_event and cancel_event.is_set():
                     break
-                is_locked = err is not None
+                scanned += 1
+                if progress_cb and scanned % 250 == 0:
+                    progress_cb(scanned, total_pending, fpath, None, None)
+                is_locked = err is not None and err in _LOCK_ERRORS
                 lock_reason = ""
                 if err is not None:
                     code_str, detail = win32_api.describe_win32_error(err)
-                    lock_reason = detail
-                    self._problematic.append(
+                    problematic.append(
                         ProblematicFile(
                             path=fpath,
                             size_bytes=size_bytes,
@@ -828,13 +820,17 @@ class WindowsNtfsBackend(DiskBackend):
                             reason_detail=detail,
                         )
                     )
+                    if not is_locked:
+                        # File vanished / unreadable for a non-lock reason: its clusters (if any)
+                        # stay unmapped in the bitmap and are treated as immovable obstacles.
+                        continue
+                    lock_reason = detail
                 cl_count = sum(e.length for e in extents)
                 if cl_count == 0 and not is_locked:
-                    scanned += 1
                     continue
                 lower_p = fpath.lower()
                 is_sys = "\\windows\\" in lower_p or "\\system volume information\\" in lower_p
-                self._files.append(
+                files.append(
                     FileEntry(
                         file_id=next_id,
                         path=fpath,
@@ -849,11 +845,12 @@ class WindowsNtfsBackend(DiskBackend):
                     )
                 )
                 next_id += 1
-                scanned += 1
-                if progress_cb and scanned % 250 == 0:
-                    progress_cb(scanned, total_pending, fpath, None, None)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
 
-        if progress_cb:
+        self._files = files
+        self._problematic = problematic
+        if progress_cb and not (cancel_event and cancel_event.is_set()):
             progress_cb(scanned, total_pending, f"{self._drive_letter}\\ Tarama tamamlandı", vinfo, self.get_bitmap_bytes())
         return vinfo
 
@@ -868,6 +865,7 @@ class WindowsNtfsBackend(DiskBackend):
 
     def get_bitmap_bytes(self) -> bytes:
         with self._bitmap_lock:
+            self._raise_if_closed()
             hint = self._volume_info.total_clusters if self._volume_info else 1_000_000
             last_exc: Exception | None = None
             for attempt in range(3):
@@ -877,7 +875,7 @@ class WindowsNtfsBackend(DiskBackend):
                     return raw
                 except OSError as exc:
                     last_exc = exc
-                    if exc.errno in (6, 21) and attempt < 2:
+                    if exc.errno in (6, 21) and attempt < 2 and not self._closed:
                         win32_api.close_handle(self._bitmap_handle)
                         self._bitmap_handle = None
                         time.sleep(0.5)
@@ -886,6 +884,52 @@ class WindowsNtfsBackend(DiskBackend):
             if last_exc is not None:
                 raise last_exc
             return b""
+
+    def _move_failure(
+        self, handle: int, file_entry: FileEntry, err: int, target_lcn: int, length: int
+    ) -> ProblematicFile:
+        """Build the ProblematicFile for a failed FSCTL_MOVE_FILE.
+
+        NTFS reports an occupied destination as STATUS_ALREADY_COMMITTED, which Win32 maps to
+        ERROR_ACCESS_DENIED (5) — indistinguishable from a real lock. Read the bitmap of just the
+        destination range: if it is in use, report a target collision (183) so the engines pick
+        another destination instead of skipping the file as locked.
+        """
+        if err == _ERROR_ACCESS_DENIED and win32_api.is_cluster_range_allocated(handle, target_lcn, length):
+            code_str, detail = win32_api.describe_win32_error(_ERROR_ALREADY_EXISTS)
+            return ProblematicFile(
+                path=file_entry.path,
+                size_bytes=file_entry.size_bytes,
+                fragments=file_entry.fragment_count,
+                win32_error=_ERROR_ALREADY_EXISTS,
+                reason_code=code_str,
+                reason_detail=(
+                    f"NTFS hedef kümeleri [{target_lcn:,}, {target_lcn + length:,}) dolu bildirdi "
+                    f"(erişim reddi olarak döndü): {detail}"
+                ),
+                lcn_start=target_lcn,
+            )
+        code_str, detail = win32_api.describe_win32_error(err)
+        return ProblematicFile(
+            path=file_entry.path,
+            size_bytes=file_entry.size_bytes,
+            fragments=file_entry.fragment_count,
+            win32_error=err,
+            reason_code=code_str,
+            reason_detail=detail,
+            lcn_start=target_lcn,
+        )
+
+    @staticmethod
+    def _refresh_extents(
+        file_entry: FileEntry, planned: list[Extent], file_handle: int | None = None
+    ) -> None:
+        """Re-query the real extents after a move; fall back to the planned layout on failure."""
+        new_exts, q_err = win32_api.get_file_extents(file_entry.path, file_handle=file_handle)
+        if q_err is None and new_exts:
+            file_entry.extents = new_exts
+        else:
+            file_entry.extents = planned
 
     def move_file_to_lcn(
         self, file_entry: FileEntry, target_lcn: int
@@ -898,45 +942,43 @@ class WindowsNtfsBackend(DiskBackend):
             if not spans and file_entry.cluster_count > 0:
                 spans = [(0, file_entry.cluster_count)]
 
-            cursor_lcn = target_lcn
-            moved_any = False
-            for span_vcn, span_len in spans:
-                vcn = span_vcn
-                remaining = span_len
-                while remaining > 0:
-                    chunk = min(max_chunk, remaining)
-                    ok, err = win32_api.move_file_extents(
-                        handle,
-                        file_entry.path,
-                        starting_vcn=vcn,
-                        target_lcn=cursor_lcn,
-                        cluster_count=chunk,
-                    )
-                    if not ok:
-                        if moved_any:
-                            new_exts, q_err = win32_api.get_file_extents(file_entry.path)
-                            if q_err is None and new_exts:
-                                file_entry.extents = new_exts
-                        code_str, detail = win32_api.describe_win32_error(err)
-                        prob = ProblematicFile(
-                            path=file_entry.path,
-                            size_bytes=file_entry.size_bytes,
-                            fragments=file_entry.fragment_count,
-                            win32_error=err,
-                            reason_code=code_str,
-                            reason_detail=detail,
-                            lcn_start=cursor_lcn,
+            planned = [Extent(e.vcn, e.lcn, e.length) for e in file_entry.extents]
+            # One handle for every 64 MB chunk and the final re-query (was one open per call)
+            fh, open_err = win32_api.open_file_for_defrag(file_entry.path)
+            if fh is None:
+                return (False, self._move_failure(handle, file_entry, open_err, target_lcn, file_entry.cluster_count))
+            try:
+                cursor_lcn = target_lcn
+                moved_any = False
+                for span_vcn, span_len in spans:
+                    vcn = span_vcn
+                    remaining = span_len
+                    while remaining > 0:
+                        chunk = min(max_chunk, remaining)
+                        ok, err = win32_api.move_file_extents(
+                            handle,
+                            file_entry.path,
+                            starting_vcn=vcn,
+                            target_lcn=cursor_lcn,
+                            cluster_count=chunk,
+                            file_handle=fh,
                         )
-                        return (False, prob)
-                    moved_any = True
-                    vcn += chunk
-                    cursor_lcn += chunk
-                    remaining -= chunk
+                        if not ok:
+                            prob = self._move_failure(handle, file_entry, err, cursor_lcn, chunk)
+                            if moved_any:
+                                # Earlier chunks did move: keep the in-memory layout truthful
+                                self._refresh_extents(file_entry, planned, fh)
+                            return (False, prob)
+                        moved_any = True
+                        planned = apply_slice_move_to_extents(planned, vcn, chunk, cursor_lcn)
+                        vcn += chunk
+                        cursor_lcn += chunk
+                        remaining -= chunk
 
-            # Re-query NTFS to verify exact post-move extents
-            new_extents, q_err = win32_api.get_file_extents(file_entry.path)
-            if q_err is None and new_extents:
-                file_entry.extents = new_extents
+                # Re-query NTFS to verify exact post-move extents
+                self._refresh_extents(file_entry, planned, fh)
+            finally:
+                win32_api.close_file_handle(fh)
             self._pace_hdd_io(file_entry.cluster_count)
             return (True, None)
 
@@ -949,30 +991,26 @@ class WindowsNtfsBackend(DiskBackend):
     ) -> tuple[bool, ProblematicFile | None]:
         with self._vol_lock:
             handle = self._ensure_handle()
-            ok, err = win32_api.move_file_extents(
-                handle,
-                file_entry.path,
-                starting_vcn=start_vcn,
-                target_lcn=target_lcn,
-                cluster_count=cluster_count,
-            )
-            if not ok:
-                code_str, detail = win32_api.describe_win32_error(err)
-                return (
-                    False,
-                    ProblematicFile(
-                        path=file_entry.path,
-                        size_bytes=file_entry.size_bytes,
-                        fragments=file_entry.fragment_count,
-                        win32_error=err,
-                        reason_code=code_str,
-                        reason_detail=detail,
-                        lcn_start=target_lcn,
-                    ),
+            fh, open_err = win32_api.open_file_for_defrag(file_entry.path)
+            if fh is None:
+                return (False, self._move_failure(handle, file_entry, open_err, target_lcn, cluster_count))
+            try:
+                ok, err = win32_api.move_file_extents(
+                    handle,
+                    file_entry.path,
+                    starting_vcn=start_vcn,
+                    target_lcn=target_lcn,
+                    cluster_count=cluster_count,
+                    file_handle=fh,
                 )
-            file_entry.extents = apply_slice_move_to_extents(
-                file_entry.extents, start_vcn, cluster_count, target_lcn
-            )
+                if not ok:
+                    return (False, self._move_failure(handle, file_entry, err, target_lcn, cluster_count))
+                planned = apply_slice_move_to_extents(
+                    file_entry.extents, start_vcn, cluster_count, target_lcn
+                )
+                self._refresh_extents(file_entry, planned, fh)
+            finally:
+                win32_api.close_file_handle(fh)
             self._pace_hdd_io(cluster_count)
             return (True, None)
 
@@ -1175,15 +1213,8 @@ class DryRunBackend(DiskBackend):
             if mft_err is not None:
                 return (False, mft_err)
 
-            allocated_old = [
-                (e.lcn, e.length) for e in file_entry.extents if e.lcn >= 0 and e.length > 0
-            ]
-            for olcn, olen in allocated_old:
-                _set_bitmap_bits(self._bitmap, olcn, olen, 0)
-
+            # Destination must be completely free, the file's own clusters included (FSCTL_MOVE_FILE)
             if cl > 0 and _range_has_set_bits(self._bitmap, target_lcn, cl):
-                for olcn, olen in allocated_old:
-                    _set_bitmap_bits(self._bitmap, olcn, olen, 1)
                 code_str, detail = win32_api.describe_win32_error(183)
                 return (
                     False,
@@ -1198,6 +1229,9 @@ class DryRunBackend(DiskBackend):
                     ),
                 )
 
+            for e in file_entry.extents:
+                if e.lcn >= 0 and e.length > 0:
+                    _set_bitmap_bits(self._bitmap, e.lcn, e.length, 0)
             _set_bitmap_bits(self._bitmap, target_lcn, cl, 1)
             file_entry.extents = [Extent(vcn=0, lcn=target_lcn, length=cl)]
             return (True, None)
@@ -1256,12 +1290,8 @@ class DryRunBackend(DiskBackend):
                 return (False, mft_err)
 
             old_segs = extract_vcn_slice_lcns(file_entry.extents, start_vcn, cluster_count)
-            for olcn, olen in old_segs:
-                _set_bitmap_bits(self._bitmap, olcn, olen, 0)
-
+            # Destination must be completely free, the slice's own clusters included
             if _range_has_set_bits(self._bitmap, target_lcn, cluster_count):
-                for olcn, olen in old_segs:
-                    _set_bitmap_bits(self._bitmap, olcn, olen, 1)
                 code_str, detail = win32_api.describe_win32_error(183)
                 return (
                     False,
@@ -1276,6 +1306,8 @@ class DryRunBackend(DiskBackend):
                     ),
                 )
 
+            for olcn, olen in old_segs:
+                _set_bitmap_bits(self._bitmap, olcn, olen, 0)
             _set_bitmap_bits(self._bitmap, target_lcn, cluster_count, 1)
             file_entry.extents = apply_slice_move_to_extents(
                 file_entry.extents, start_vcn, cluster_count, target_lcn
