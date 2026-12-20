@@ -464,6 +464,8 @@ class FileEntry:
     is_locked: bool = False
     is_system: bool = False
     lock_reason: str = ""
+    # Fewest extents the filesystem can hold this file in (btrfs caps the size of one extent)
+    min_fragments: int = 1
 
     @property
     def fragment_count(self) -> int:
@@ -471,7 +473,7 @@ class FileEntry:
 
     @property
     def is_fragmented(self) -> bool:
-        return len(self.extents) > 1
+        return len(self.extents) > max(1, self.min_fragments)
 
     @property
     def start_lcn(self) -> int:

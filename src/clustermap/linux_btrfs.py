@@ -28,6 +28,11 @@ _CONTIGUOUS_PROFILES = frozenset({"single", "DUP", "RAID1", "RAID1C3", "RAID1C4"
 
 PKEXEC_TIMEOUT_S = 300
 
+# fs/btrfs/ctree.h BTRFS_MAX_EXTENT_SIZE and fs/btrfs/compression.h BTRFS_MAX_UNCOMPRESSED:
+# btrfs never writes a longer extent, so a large file always spans several of them.
+BTRFS_MAX_EXTENT_SIZE = 128 * 1024 * 1024
+BTRFS_MAX_UNCOMPRESSED = 128 * 1024
+
 
 @dataclass(frozen=True, slots=True)
 class Chunk:
@@ -202,3 +207,9 @@ def read_chunk_map(device: str) -> ChunkMap:
         del _cache[stale]
     _cache[key] = chunk_map
     return chunk_map
+
+
+def min_extent_count(size_bytes: int, *, compressed: bool) -> int:
+    """Fewest extents btrfs can store a file of `size_bytes` in; defrag cannot go below it."""
+    cap = BTRFS_MAX_UNCOMPRESSED if compressed else BTRFS_MAX_EXTENT_SIZE
+    return max(1, -(-size_bytes // cap))

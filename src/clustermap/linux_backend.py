@@ -315,6 +315,9 @@ class LinuxReadOnlyBackend(DiskBackend):
                             cluster_count=sum(e.length for e in extents),
                             extents=extents,
                             group=classify_file(vpath),
+                            min_fragments=(
+                                linux_btrfs.min_extent_count(est.st_size, compressed=compressed) if is_btrfs else 1
+                            ),
                         )
                     )
                     scanned += 1

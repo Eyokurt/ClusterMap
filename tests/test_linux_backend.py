@@ -368,6 +368,51 @@ def test_btrfs_scan_translates_addresses_and_shows_metadata(tmp_path, monkeypatc
     assert not ok and prob is not None and prob.reason_code == "SALT_OKUNUR"
 
 
+@linux_only
+def test_btrfs_files_split_only_by_the_extent_size_cap_are_not_fragmented(tmp_path, monkeypatch) -> None:
+    # btrfs never writes an extent above 128 MiB (128 KiB for compressed data), so a file made of
+    # full-size extents is as whole as the filesystem allows: BTRFS_IOC_DEFRAG_RANGE cannot improve
+    # it, and offering it for defrag reported success on the same files forever.
+    mib = 1024 * 1024
+    root = tmp_path / "btr"
+    root.mkdir()
+    for name, size in {"video.mkv": 300 * mib, "zst.log": 384 * 1024, "split.bin": 8 * mib}.items():
+        with open(root / name, "wb") as fh:
+            fh.truncate(size)
+    data = 1 << 30
+    chunk = linux_btrfs.Chunk(data, 1 << 30, "DATA", "single", ((1, data),))
+    cmap = linux_btrfs.ChunkMap([chunk])
+    enc = linux_fs.FIEMAP_EXTENT_ENCODED
+    layout = {
+        "video.mkv": [  # 128 + 128 + 44 MiB with gaps: three extents is the fewest possible
+            PhysicalExtent(0, data, 128 * mib),
+            PhysicalExtent(128 * mib, data + 200 * mib, 128 * mib),
+            PhysicalExtent(256 * mib, data + 400 * mib, 44 * mib),
+        ],
+        "zst.log": [PhysicalExtent(i * 131072, data + 600 * mib + i * 65536, 131072, enc) for i in range(3)],
+        "split.bin": [  # 8 MiB in two pieces: really fragmented
+            PhysicalExtent(0, data + 700 * mib, 4 * mib),
+            PhysicalExtent(4 * mib, data + 800 * mib, 4 * mib),
+        ],
+    }
+    st = os.stat(root)
+    mount = LinuxMount(str(root), "/dev/fakebtr", "btrfs", os.major(st.st_dev), os.minor(st.st_dev))
+    monkeypatch.setattr(linux_fs, "list_mounts", lambda: [mount])
+    monkeypatch.setattr(linux_fs, "all_mountpoints", lambda: frozenset())
+    monkeypatch.setattr(linux_fs, "fiemap_path", lambda path: layout[os.path.basename(path)])
+    monkeypatch.setattr(linux_fs, "device_size_bytes", lambda major, minor: 4 << 30)
+    monkeypatch.setattr(linux_btrfs, "read_chunk_map", lambda device: cmap)
+
+    backend = LinuxReadOnlyBackend(str(root))
+    backend.scan()
+    by_name = {f.name: f for f in backend.files}
+
+    assert by_name["video.mkv"].fragment_count == 3
+    assert not by_name["video.mkv"].is_fragmented
+    assert not by_name["zst.log"].is_fragmented
+    assert by_name["split.bin"].is_fragmented
+
+
 def test_multi_device_btrfs_is_listed_but_not_scannable(monkeypatch, tmp_path) -> None:
     mount = LinuxMount(str(tmp_path), "/dev/sdx1", "btrfs", 8, 1)
     monkeypatch.setattr(linux_fs, "list_mounts", lambda: [mount])
